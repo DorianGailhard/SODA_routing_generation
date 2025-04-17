@@ -28,16 +28,14 @@ class Trainer:
         self.metrics = metrics
         self.cfg = cfg
 
-        self.device = "cuda" if th.cuda.is_available() and not cfg.debugging else "cpu"
+        self.device = "cuda" if th.cuda.is_available() else "cpu"
         self.sign_net = sign_net.to(self.device) if sign_net is not None else None
         self.model = model.to(self.device)
         
-        self.method = method
-        self.placement = placement
+        self.method = method.to(self.device)
+        self.placement = placement.to(self.device)
         
         self.output_dir = Path(HydraConfig.get().runtime.output_dir)
-        
-        self.model = model
         self.optimizer = AdamW(self.model.parameters(), cfg.training.lr)
         self.policy_optimizer = policy_optimizer
         
@@ -122,21 +120,24 @@ class Trainer:
                     self.save_checkpoint()
 
     def run_episode(self):
-        reward_each_step, probability_each_step, reward_terms = self.method.run_episode(
-            init_routings=self.routings.init_adj, model=self.model, sign_net=self.sign_net, placement=self.placement
+        reward_each_step, probability_each_step = self.method.run_episode(
+            routings=self.routings, model=self.model, sign_net=self.sign_net, placement=self.placement, depth_episode=self.cfg.training.depth_episode
         )
 
-        reward = self.policy_optimizer(self.model, self.optimizer, reward_each_step, probability_each_step)
-        reward_terms["reward"] = reward
+        returns = self.policy_optimizer(self.model, self.optimizer, reward_each_step, probability_each_step)
+        
+        # Will be logged
+        log_outputs = {}
+        log_outputs["returns"] = returns.mean().item()
 
-        return reward_terms
+        return log_outputs
 
     def run_test(self):
         """Compute metrics on the generated samples and save them."""
         print(f"Running validation at {self.num_timesteps} steps.")
 
-        reward_each_step, probability_each_step, reward_terms, generated_samples = self.method.run_test(
-            init_routings=self.routings.init_adj, model=self.model, sign_net=self.sign_net, placement=self.placement
+        reward_each_step, probability_each_step, generated_samples = self.method.run_test(
+            routings=self.routings, model=self.model, sign_net=self.sign_net, placement=self.placement, depth_episode=self.cfg.training.depth_episode
         )
         
         test_results = {}

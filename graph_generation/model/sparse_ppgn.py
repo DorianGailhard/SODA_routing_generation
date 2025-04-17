@@ -1,7 +1,6 @@
 import torch as th
 from torch.nn import Dropout, Linear, Module, ModuleList
 from torch_geometric.typing import SparseTensor
-from torch_geometric.utils import coalesce
 from torch_scatter import scatter
 
 from .mlp import MLP
@@ -34,12 +33,12 @@ class SparsePPGN(Module):
         self.switch_pos_layer = Linear(switch_in_features, emb_features)
         
         # In layers
-        self.init_in_mlp = MLP(5 * emb_features, [hidden_features, hidden_features])
-        self.target_in_mlp = MLP(5 * emb_features, [hidden_features, hidden_features])
-        self.switch_in_mlp = MLP(5 * emb_features, [hidden_features, hidden_features])
-        self.route_node_in_mlp = MLP(5 * emb_features, [hidden_features, hidden_features])
-        self.edge_in_mlp = MLP(5 * emb_features, [hidden_features, hidden_features])
-        self.edge_to_predict_in_mlp = MLP(5 * emb_features, [hidden_features, hidden_features])
+        self.init_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
+        self.target_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
+        self.switch_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
+        self.route_node_in_mlp = MLP(1 * emb_features, [hidden_features, hidden_features])
+        self.edge_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
+        self.edge_to_predict_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
 
         # GNN layers
         self.sparse_ppgn_layers = ModuleList(
@@ -64,12 +63,11 @@ class SparsePPGN(Module):
         switch_positions,
         model,
         node_emb,
-        target_size,
     ):
         # Embedding
-        init_pos_emb = self.init_emb_layer(init_positions)
-        target_pos_emb = self.target_emb_layer(target_positions)
-        switch_pos_emb = self.switch_emb_layer(switch_positions)
+        init_pos_emb = self.init_pos_layer(init_positions)
+        target_pos_emb = self.target_pos_layer(target_positions)
+        switch_pos_emb = self.switch_pos_layer(switch_positions)
         
         # Input
         # Initiators
@@ -81,7 +79,7 @@ class SparsePPGN(Module):
         x_init = th.cat(x_init, dim=-1)
             
         x_init = self.dropout(x_init)
-        x_init = self.node_in_mlp(x_init)
+        x_init = self.init_in_mlp(x_init)
         
         # Targets
         x_target = [
@@ -92,7 +90,7 @@ class SparsePPGN(Module):
         x_target = th.cat(x_target, dim=-1)
             
         x_target = self.dropout(x_target)
-        x_target = self.node_in_mlp(x_target)
+        x_target = self.target_in_mlp(x_target)
         
         # Switches
         x_switch = [
@@ -103,7 +101,7 @@ class SparsePPGN(Module):
         x_switch = th.cat(x_switch, dim=-1)
             
         x_switch = self.dropout(x_switch)
-        x_switch = self.node_in_mlp(x_switch)
+        x_switch = self.switch_in_mlp(x_switch)
         
         # Route nodes
         x_route_node = [
@@ -113,7 +111,7 @@ class SparsePPGN(Module):
         x_route_node = th.cat(x_route_node, dim=-1)
             
         x_route_node = self.dropout(x_route_node)
-        x_route_node = self.node_in_mlp(x_route_node)
+        x_route_node = self.route_node_in_mlp(x_route_node)
         
         # Edges
         x_edge = [
@@ -126,16 +124,8 @@ class SparsePPGN(Module):
         x_edge = self.dropout(x_edge)
         x_edge = self.edge_in_mlp(x_edge)
         
-        # Edges to predict
-        x_edge_to_predict = [
-            node_emb[edge_index_to_predict[0]],
-            node_emb[edge_index_to_predict[1]],
-        ]
+        # !!!! Edges to predict found a bit below !!!!
         
-        x_edge_to_predict = th.cat(x_edge_to_predict, dim=-1)
-                
-        x_edge_to_predict = self.dropout(x_edge_to_predict)
-        x_edge_to_predict = self.edge_to_predict_in_mlp(x_edge_to_predict)
 
         # construct triangle_index
         # the indexed elements are the edges of the triangles (including self-loops)
@@ -151,9 +141,9 @@ class SparsePPGN(Module):
         x = th.zeros(node_emb.size(0), x_init.size(1), device=x_init.device)
 
         # Change the indices so they correspond to the indices of the graph
-        x[node_type == 0] = x_init
-        x[node_type == 1] = x_target
-        x[node_type == 2] = x_switch
+        x[node_type == 0] = x_switch
+        x[node_type == 1] = x_init
+        x[node_type == 2] = x_target
         x[node_type == 3] = x_route_node
         x = th.cat([x, x_edge], dim=0)
 
@@ -163,8 +153,23 @@ class SparsePPGN(Module):
         edge_id_to_edge_num[edge_id] = th.arange(edge_id.size(0), device=x.device)
         
         
+        
+        # Edges to predict
         # Replace edge embedding by a special embedding when the edge needs to be predicted (not very clean, but don't know how to do it else)
-        x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]] = x_edge_to_predict
+        if edge_index_to_predict.size(0) > 0:
+            x_edge_to_predict = [
+                node_emb[edge_index_to_predict[0]],
+                node_emb[edge_index_to_predict[1]],
+            ]
+            
+            x_edge_to_predict = th.cat(x_edge_to_predict, dim=-1)
+                    
+            x_edge_to_predict = self.dropout(x_edge_to_predict)
+            x_edge_to_predict = self.edge_to_predict_in_mlp(x_edge_to_predict)
+            
+            x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]] = x_edge_to_predict
+        
+        
         
 
         rowptr, col = SparseTensor.from_edge_index(
@@ -212,8 +217,12 @@ class SparsePPGN(Module):
 
         # Out layers
         out_switch = self.switch_out_layer(x[:n][node_type == 0])
-        out_edge = self.edge_out_layer(x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]])
-
+        
+        if edge_index_to_predict.size(0) > 0:
+            out_edge = self.edge_out_layer(x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]])
+        else:
+            out_edge = th.empty((0, 1), device=x.device)
+            
         return out_switch, out_edge
 
 

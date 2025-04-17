@@ -27,12 +27,14 @@ class Reinforce:
         log_probs = torch.log(probs)
             
         # Compute the loss (policy gradient loss)
-        loss = -torch.sum(log_probs * returns)  # We negate because we want to maximize the return
+        loss = torch.sum(log_probs * returns)  # We want to minimize the return
 
         # Perform the optimization step
-        self.optimizer.zero_grad()  # Clear previous gradients
+        optimizer.zero_grad()  # Clear previous gradients
         loss.backward()  # Backpropagate to compute gradients
-        self.optimizer.step()  # Update the policy network parameters
+        optimizer.step()  # Update the policy network parameters
+        
+        return returns
 
     def compute_returns(self, rewards):
         """

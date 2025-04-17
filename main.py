@@ -58,14 +58,14 @@ def get_expansion_items(cfg: DictConfig):
     )
     
     # Placement
-    if cfg.training.placement == "RePlAce":
-        placement = gg.placement.replace()
+    if cfg.training.placement == "replace":
+        placement = gg.placement.RePlAce()
     else:
         raise ValueError(f"Unknown placement name: {cfg.training.placement}")
     
     # Policy update
-    if cfg.training.policy_optimizer == "REINFORCE":
-        policy_optimizer = gg.policy.Reinforce(gamma=cfg.training.gamma)
+    if cfg.training.optimizer == "reinforce":
+        policy_optimizer = gg.policy.Reinforce(gamma=cfg.optimizer.parameters.gamma)
     else:
         raise ValueError(f"Unknown policy optimizer name: {cfg.training.policy_optimizer}")
     
@@ -80,9 +80,6 @@ def get_expansion_items(cfg: DictConfig):
 
 @hydra.main(config_path="config", config_name="config", version_base="1.3")
 def main(cfg: DictConfig):
-    if cfg.debugging:
-        os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
-
     # Fix random seeds
     random.seed(0)
     np.random.seed(0)
@@ -91,11 +88,9 @@ def main(cfg: DictConfig):
     # routings
     if cfg.dataset.load:
         with open(Path("./data") / f"{cfg.dataset.name}.pkl", "rb") as f:
-            dataset = pickle.load(f)
+            routings = pickle.load(f)
 
-        routings = dataset["routings"]
-
-    data = [gg.data.routing(routing) for routing in routings]
+    data = [gg.data.Routing(routing) for routing in routings]
 
     # Metrics
     validation_metrics = [

@@ -1,0 +1,4 @@
+name: REINFORCE
+
+parameters:
+  gamma: 0.99

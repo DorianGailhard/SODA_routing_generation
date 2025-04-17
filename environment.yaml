@@ -1,4 +1,4 @@
-name: hypergraph-generation-features
+name: routing-generation
 channels:
   - pytorch
   - pyg
@@ -275,6 +275,4 @@ dependencies:
   - pip:
       - platformdirs==4.2.2
       - pytz==2024.1
-      - hypernetx==2.3.5
-      - POT
       - -e .

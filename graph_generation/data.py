@@ -9,110 +9,143 @@ import numpy as np
 class Routing:
     def __init__(self, routing):
         # Initialize the attributes for the Routing class
-        self.adj, self.node_type, self.switch_positions = self.routing_to_torch_sparse(routing["adj"])
-        
-        self.init_adj, self.init_node_type = self.get_init_torch_sparse(self.adj, self.node_type)
-        
-        self.blockages_positions = th.stack([block[0] for block in routing["blockages"]], dim=0)
-        self.blockages_dimensions = th.stack([block[1] for block in routing["blockages"]], dim=0)
-        
-        self.floorplan_dim = routing[2] # (height, width)
-
-        # Initialize Manhattan distance calculator
-        self.manhattan_calculator = ManhattanDistanceCalculator(self.floorplan_dim, self.blockages)
-        
         self.device = "cuda" if th.cuda.is_available() else "cpu"
         
+        self.adj, self.node_type, self.switch_positions, self.init_positions, self.target_positions = self.routing_to_torch_sparse(routing["graph"])
+        
+        self.init_adj, self.init_adj_no_route_node, self.init_node_type = self.get_init_torch_sparse(self.adj, self.node_type)
+        
+        self.blockages_positions = th.stack([th.tensor(block["pos"], device=self.device) for block in routing["blockages"]], dim=0)
+        self.blockages_dimensions = th.stack([th.tensor(block["dim"], device=self.device) for block in routing["blockages"]], dim=0)
+        
+        self.floorplan_dim = routing["floorplan_dim"] # (height, width)
+
+        # Initialize Manhattan distance calculator
+        self.manhattan_calculator = ManhattanDistanceCalculator(self.floorplan_dim, self.blockages_positions, self.blockages_dimensions)
         
     def routing_to_torch_sparse(self, route_graph):
         node_mapping = {}
         node_type_list = []
         positions_switch_list = []
+        positions_init_list = []
+        positions_target_list = []
         edge_list = []
         
+        node_type_str_to_int = {"s": 0, "i" : 1, "t": 2}
+        
         # Assign unique indices to nodes
-        for idx, (node, attrs) in enumerate(route_graph.nodes(data=True)):
+        for idx, node in enumerate(route_graph.nodes):
             node_mapping[node] = idx
-            node_type_list.append(attrs["attrs"].T)  # Assign type
-            positions_switch_list.append([attrs["attrs"].x, attrs["attrs"].y])
+            node_type_list.append(node_type_str_to_int[route_graph.nodes[node]["T"]])  # Assign type
+            
+            if route_graph.nodes[node]["T"] == "s":
+                positions_switch_list.append([route_graph.nodes[node]["x"], route_graph.nodes[node]["y"]])
+            elif route_graph.nodes[node]["T"] == "i":
+                positions_init_list.append([route_graph.nodes[node]["x"], route_graph.nodes[node]["y"]])
+            elif route_graph.nodes[node]["T"] == "t":
+                positions_target_list.append([route_graph.nodes[node]["x"], route_graph.nodes[node]["y"]])
         
         # Process edges and create route nodes
-        for u, v, attrs in route_graph.edges(data=True):
-            for route in attrs["attrs"].routes:
+        for u, v in route_graph.edges:
+            for route in route_graph.edges[u, v]["routes"]:
                 route_node = f"route_{u}_{v}_{route}"
                 route_idx = len(node_mapping)
                 node_mapping[route_node] = route_idx
                 node_type_list.append(3)  # Route node type (T=r)
                 
-                # Add edges
-                edge_list.append((node_mapping[u], route_idx))
-                edge_list.append((route_idx, node_mapping[v]))
-                edge_list.append((node_mapping[route[0]], route_idx))
-                edge_list.append((route_idx, node_mapping[route[1]]))
-        
+                # Insert a route node inside the edge
+                edge_list.append((node_mapping[u], route_idx)) # switch -> route node
+                edge_list.append((route_idx, node_mapping[v])) # route node -> other switch
+                
+                edge_list.append((node_mapping[route[0]], route_idx)) # init -> route node
+                edge_list.append((route_idx, node_mapping[route[0]])) # route node -> init
+                
+                edge_list.append((node_mapping[route[1]], route_idx)) # target -> route node
+                edge_list.append((route_idx, node_mapping[route[1]])) # route node -> target
+                
         # Convert edge list to tensors
-        edge_index = th.tensor(edge_list, dtype=th.long).t()
+        edge_index = th.tensor(edge_list, dtype=th.long, device=self.device).t()
         num_nodes = len(node_mapping)
         
         # Create adjacency matrix as sparse tensor
-        adjacency_matrix = SparseTensor(row=edge_index[0], col=edge_index[1], sparse_sizes=(num_nodes, num_nodes))
+        adjacency_matrix = SparseTensor.from_edge_index(edge_index, sparse_sizes=(num_nodes, num_nodes)).coalesce(reduce="mean")
         
         # Convert node_type list to tensor
         node_type = th.tensor(node_type_list, dtype=th.long, device=self.device)
         positions_switch = th.tensor(positions_switch_list, device=self.device)
+        positions_init = th.tensor(positions_init_list, device=self.device)
+        positions_target = th.tensor(positions_target_list, device=self.device)
         
         # Sort so we have node_type = [0, 0, ... 1, 1, ... 2 .. 3]
         sorted_order = th.argsort(node_type)
         
-        return adjacency_matrix[sorted_order, :][:, sorted_order], node_type[sorted_order], positions_switch[sorted_order]
+        return adjacency_matrix[sorted_order, :][:, sorted_order], node_type[sorted_order], positions_switch, positions_init, positions_target
     
     
-    def torch_sparse_to_routing(adj_matrix, node_type, positions_switches):
+    def torch_sparse_to_routing(self, adj_matrix, node_type, positions_switches):
         routing = nx.DiGraph()
-        num_nodes = node_type.shape[0]
         
-        # Create nodes with attributes
-        for idx in range(num_nodes):
-            node_T = node_type[idx].item()
-            
-            if node_T != 3:
-                routing.add_node(idx, T=node_T)
+        # Get positions
+        positions = th.zeros((node_type.size(0), 2), device=self.device)
+        positions[node_type == 0] = positions_switches
+        positions[node_type == 1] = self.init_positions
+        positions[node_type == 2] = self.target_positions
         
-        # Retrieve edges from sparse tensor
+        # Create nodes
+        non_route_mask = node_type != 3
+        node_indices = th.where(non_route_mask)[0]
+        node_attrs = {
+            i.item(): {
+                'T': node_type[i].item(),
+                'x': positions[i][0],
+                'y': positions[i][1],
+            } for i in node_indices
+        }
+        
+        routing.add_nodes_from(node_attrs.items())
+        
+        # Find route nodes (type 3)
         row, col, _ = adj_matrix.coo()
-        edges = list(zip(row.tolist(), col.tolist()))
+        
+        route_nodes = th.where(node_type == 3)[0]
         
         processed_routes = {}
         
-        # Process edges to remove route nodes
-        for route_node in [n for n in range(num_nodes) if node_type[n] == 3]:
-            neighbors_in = [u for u, v in edges if v == route_node]
-            neighbors_out = [v for u, v in edges if u == route_node]
-            switch_in = [n for n in neighbors_in if node_type[n] == 0]
-            switch_out = [n for n in neighbors_out if node_type[n] == 0]
+        # Process route nodes
+        for route_node in route_nodes:
+            route_node = route_node.item()
             
-            if len(switch_in) == 1 and len(switch_out) == 1: # switch -> route_node -> switch
-                u = switch_in[0]
-                v = switch_out[0]
-                
-                route = ([u for u, v in edges if v == route_node and node_type[u] == 1][0], [u for u, v in edges if u == route_node and node_type[v] == 2][0])
-            elif len(switch_in) == 1 and len(switch_out) == 0: # switch -> route_node -> target
-                u = switch_in[0]
-                v = neighbors_out[0] # only outgoing neighbor is a target
-                
-                route = ([u for u, v in edges if v == route_node and node_type[u] == 1][0], v)
-            elif len(switch_in) == 0 and len(switch_out) == 1: # init -> route_node -> switch
-                u = neighbors_in[0] # only incoming neighbor is an initiator
-                v = switch_out[0]
-                
-                route = (u, [u for u, v in edges if u == route_node and node_type[v] == 2][0])
+            neighbors_in = row[col == route_node]
+            neighbors_out = col[row == route_node]
             
-            # Add to processed routes
-            if (u, v) not in processed_routes:
-                processed_routes[(u, v)] = []
-            processed_routes[(u, v)].append(route)
+            switch_in = neighbors_in[node_type[neighbors_in] == 0]
+            switch_out = neighbors_out[node_type[neighbors_out] == 0]
+            
+            # Find how to collapse the route node
+            if len(switch_in) == 1 and len(switch_out) == 1: # switch -> switch
+                u, v = switch_in[0].item(), switch_out[0].item()
+                route = (
+                    row[(col == route_node) & (node_type[row] == 1)][0].item(),
+                    col[(row == route_node) & (node_type[col] == 2)][0].item()
+                )
+            elif len(switch_in) == 1 and len(switch_out) == 0: # switch -> target
+                u, v = switch_in[0].item(), neighbors_out[0].item()
+                route = (
+                    row[(col == route_node) & (node_type[row] == 1)][0].item(),
+                    v
+                )
+            elif len(switch_in) == 0 and len(switch_out) == 1: # init -> switch
+                u, v = neighbors_in[0].item(), switch_out[0].item()
+                route = (
+                    u,
+                    col[(row == route_node) & (node_type[col] == 2)][0].item()
+                )
+            
+            # Update processed routes
+            key = (u, v)
+            processed_routes.setdefault(key, []).append(route)
         
-        # Add reconstructed edges
+        # Add edges
         for (u, v), routes in processed_routes.items():
             routing.add_edge(u, v, attrs={"routes": routes})
         
@@ -146,29 +179,91 @@ class Routing:
         shift_index = (node_type == 0).sum() - 1 # How much is it necessary to shift the indices for initiators and targets
         
         for i, (init, target) in enumerate(init_target_pairs):
-            # init -> left route node
+            # init <-> left route node
             row_list.append(init - shift_index)
-            col_list.append(n_nodes - 2*i)
+            col_list.append(n_nodes-1 - 2*i) # n_nodes-1 because indices start at 0
+            
+            row_list.append(n_nodes-1 - 2*i)
+            col_list.append(init - shift_index)
+            
+            # left route node <-> target
+            row_list.append(target - shift_index)
+            col_list.append(n_nodes-1 - 2*i)
+            
+            row_list.append(n_nodes-1 - 2*i)
+            col_list.append(target - shift_index)
+            
             
             # left route node -> switch
-            row_list.append(n_nodes - 2*i)
+            row_list.append(n_nodes-1 - 2*i)
             col_list.append(0)
             
             # switch -> right route node
             row_list.append(0)
-            col_list.append(n_nodes - 2*i - 1)
+            col_list.append(n_nodes-1 - 2*i - 1)
             
-            # right route node -> 
-            row_list.append(n_nodes - 2*i - 1)
+            
+            # right route node <-> init
+            row_list.append(n_nodes-1 - 2*i - 1)
+            col_list.append(init - shift_index)
+            
+            row_list.append(init - shift_index)
+            col_list.append(n_nodes-1 - 2*i - 1)
+            
+            # right route node <-> target
+            row_list.append(n_nodes-1 - 2*i - 1)
             col_list.append(target - shift_index)
             
-        adj = SparseTensor(row=th.tensor(row_list, device=self.device), col=th.tensor(col_list, device=self.device), val=th.ones(len(row_list), device=self.device))
-        node_type = th.Tensor(node_type_list, device=self.device)
+            row_list.append(target - shift_index)
+            col_list.append(n_nodes-1 - 2*i - 1)
+            
+            
+        node_type = th.tensor(node_type_list, device=self.device)
         
-        return adj, node_type
+        adj = SparseTensor(
+            row=th.tensor(row_list, device=self.device),
+            col=th.tensor(col_list, device=self.device),
+            value=th.ones(len(row_list), device=self.device),
+            sparse_sizes=(node_type.size(0), node_type.size(0))
+        )
+        
+        
+        # Build sparse adjacency matrix without route nodes
+        row_list = []
+        col_list = []
+        
+        init_set = set()
+        target_set = set()
+        
+        # Collect unique inits and targets
+        for init, target in init_target_pairs:
+            init_set.add(init - shift_index)
+            target_set.add(target - shift_index)
+
+        # Create edges: init -> 0
+        for init in init_set:
+            row_list.append(init)
+            col_list.append(0)
+        
+        # Create edges: 0 -> target
+        for target in target_set:
+            row_list.append(0)
+            col_list.append(target)
+
+        size = 1 + (node_type == 1).sum() + (node_type == 2).sum()
+
+        adj_no_route_node = SparseTensor(
+            row=th.tensor(row_list, device=self.device),
+            col=th.tensor(col_list, device=self.device),
+            value=th.ones(len(row_list), device=self.device),
+            sparse_sizes=(size, size)
+        )
+        
+        return adj, adj_no_route_node, node_type
+    
     
     def get_wirelength(self, adj: SparseTensor, node_type: th.Tensor,
-                   positions: th.Tensor, routelength: bool) -> float:
+                   positions_switches: th.Tensor, routelength: bool) -> float:
         """
         Calculate total wirelength with:
         - switch-to-switch: uses calculate_distances()
@@ -179,9 +274,12 @@ class Routing:
         - routelength: if True, compute the sum of the length of all routes instead of only wires
         """
         # Move positions to cpu and numpy for fast access
-        positions = positions.cpu().numpy()
+        positions = th.zeros((node_type.size(0), 2), device=self.device)
+        positions[node_type == 0] = positions_switches
+        positions[node_type == 1] = self.init_positions
+        positions[node_type == 2] = self.target_positions        
         
-        total_wirelength = 0
+        total_wirelength = th.tensor(0., device=self.device)
         
         # Switch -> switch connection
         if len(positions) > 1:
@@ -191,17 +289,17 @@ class Routing:
             pos_src = positions[row]
             pos_dst = positions[col]
             
-            dist_switch = self.manhattan_calculator.calculate_distances(pos_src, pos_dst)
+            dist_switch = self.manhattan_calculator.calculate_distances(pos_src.cpu().numpy(), pos_dst.cpu().numpy())
             
             if routelength:
-                total_wirelength += (n_routes * dist_switch).sum().item()
+                total_wirelength += (n_routes * th.as_tensor(dist_switch, device=self.device)).sum()
             else:
-                total_wirelength += dist_switch.sum().item()
+                total_wirelength += dist_switch.sum()
                 
              
                 
              
-        # Inititator -> switch connection
+        # Initiator -> switch connection
         row, col, n_routes = adj.coo()
         type0_mask = node_type == 0
         type3_mask = node_type == 3
@@ -213,7 +311,7 @@ class Routing:
         # Get all type3 nodes with outgoing 3->0
         outgoing = row[type3_mask[row] & type0_mask[col]]
         
-        # Only route_node -> switch, no switch before
+        # Only keep route_node -> switch, no switch before
         cond = th.zeros_like(type3_mask)
         cond[outgoing] = True
         cond[incoming] = False
@@ -222,15 +320,15 @@ class Routing:
         adj_init_cond = adj[node_type == 1, cond]@adj[cond, node_type == 0]
         row_init_cond, col_init_cond, n_init_cond = adj_init_cond.coo()
         
-        blockage_src = row_init_cond
+        pos_src = positions[row_init_cond]
         pos_dst = positions[col_init_cond]
         
-        dist_init_switch = self.manhattan_calculator.calculate_distances_to_blockage(pos_dst, blockage_src)
+        dist_init_switch = self.manhattan_calculator.calculate_distances(pos_src.cpu().numpy(), pos_dst.cpu().numpy())
         
         if routelength:
-            total_wirelength += (n_init_cond * dist_init_switch).sum().item()
+            total_wirelength += (n_init_cond * th.as_tensor(dist_init_switch, device=self.device)).sum()
         else:
-            total_wirelength += dist_init_switch.sum().item()
+            total_wirelength += dist_init_switch.sum()
             
             
             
@@ -246,22 +344,22 @@ class Routing:
         # Get all type3 nodes with outgoing 3->0
         outgoing = row[type3_mask[row] & type0_mask[col]]
         
-        # Only switch -> route_node, no switch after
+        # Only keep switch -> route_node, no switch after
         cond = th.zeros_like(type3_mask)
         cond[incoming] = True
         cond[outgoing] = False
         
         
-        adj_cond_target = adj[node_type == 0, cond]@adj[cond, node_type == 2]
-        row_cond_target, col_cond_target, n_cond_target = adj_cond_target.coo()
+        adj_target_cond = adj[node_type == 0, cond]@adj[cond, node_type == 2]
+        row_target_cond, col_target_cond, n_target_cond = adj_target_cond.coo()
         
-        pos_src = positions[row_cond_target]
-        blockage_dst = col_cond_target
+        pos_src = positions[row_target_cond]
+        pos_dst = positions[col_target_cond]
         
-        dist_switch_target = self.manhattan_calculator.calculate_distances_to_blockage(pos_src, blockage_dst)
+        dist_switch_target = self.manhattan_calculator.calculate_distances(pos_src.cpu().numpy(), pos_dst.cpu().numpy())
         
         if routelength:
-            total_wirelength += (n_cond_target * dist_switch_target).sum().item()
+            total_wirelength += (n_target_cond * th.as_tensor(dist_switch_target, device=self.device)).sum().item()
         else:
             total_wirelength += dist_switch_target.sum().item()
         
@@ -277,10 +375,11 @@ class Region:
     top: float
 
 class ManhattanDistanceCalculator:
-    def __init__(self, floorplan_dim: Tuple[float, float], 
+    def __init__(self,
+                 floorplan_dim: Tuple[float, float], 
                  blockages_positions: th.Tensor, 
                  blockages_dimensions: th.Tensor):
-        self.height, self.width = floorplan_dim
+        self.width, self.height = floorplan_dim
         self.blockages_positions = blockages_positions
         self.blockages_dimensions = blockages_dimensions
         
@@ -292,7 +391,8 @@ class ManhattanDistanceCalculator:
         self.region_distances, self.entry_exit_corners = self._precompute_region_data()
         
         # Precompute region-to-blockage distances
-        self.region_blockage_distances = self._precompute_region_blockage_distances()
+        # Not necessarily for now
+        #self.region_blockage_distances = self._precompute_region_blockage_distances()
     
     def _compute_free_regions(self) -> List[Region]:
         """Compute free regions by subtracting blockages from floorplan"""
@@ -387,37 +487,29 @@ class ManhattanDistanceCalculator:
                 r2 = regions[j]
                 r2_corners = self._get_region_corners(r2)
                 
-                # Check horizontal adjacency
-                if abs(r1.right - r2.left) < 1e-6:
-                    # Find overlapping y-range
+                # Check horizontal adjacency: left/right
+                if abs(r1.right - r2.left) < 1e-6 or abs(r2.right - r1.left) < 1e-6:
                     y_min = max(r1.bottom, r2.bottom)
                     y_max = min(r1.top, r2.top)
-                    if y_min >= y_max:
-                        continue
-                    
-                    # Connect right corners of r1 to left corners of r2
-                    for c1_idx, (x1, y1) in enumerate(r1_corners):
-                        if abs(x1 - r1.right) < 1e-6 and y_min <= y1 <= y_max:
+                    if y_min < y_max:
+                        # Try all corners between them
+                        for c1_idx, (x1, y1) in enumerate(r1_corners):
                             for c2_idx, (x2, y2) in enumerate(r2_corners):
-                                if abs(x2 - r2.left) < 1e-6 and abs(y1 - y2) < 1e-6:
+                                if abs(x1 - x2) < 1e-6:
                                     dist = abs(x1 - x2) + abs(y1 - y2)
                                     G.add_edge((i, c1_idx), (j, c2_idx), weight=dist)
                 
-                # Check vertical adjacency
-                elif abs(r1.top - r2.bottom) < 1e-6:
-                    # Find overlapping x-range
+                # Check vertical adjacency: top/bottom
+                if abs(r1.top - r2.bottom) < 1e-6 or abs(r2.top - r1.bottom) < 1e-6:
                     x_min = max(r1.left, r2.left)
                     x_max = min(r1.right, r2.right)
-                    if x_min >= x_max:
-                        continue
-                    
-                    # Connect top corners of r1 to bottom corners of r2
-                    for c1_idx, (x1, y1) in enumerate(r1_corners):
-                        if abs(y1 - r1.top) < 1e-6 and x_min <= x1 <= x_max:
+                    if x_min < x_max:
+                        for c1_idx, (x1, y1) in enumerate(r1_corners):
                             for c2_idx, (x2, y2) in enumerate(r2_corners):
-                                if abs(y2 - r2.bottom) < 1e-6 and abs(x1 - x2) < 1e-6:
+                                if abs(y1 - y2) < 1e-6:
                                     dist = abs(x1 - x2) + abs(y1 - y2)
                                     G.add_edge((i, c1_idx), (j, c2_idx), weight=dist)
+
         
         return G
     
@@ -428,46 +520,45 @@ class ManhattanDistanceCalculator:
         G = self.corner_graph
         
         # Precompute all pairs shortest paths between regions
-        regions = list(range(len(self.free_regions)))
-        
-        for src_region in regions:
+        for src_region in range(len(self.free_regions)):
             # Get all corners in source region
-            src_corners = [n for n in G.nodes() if n[0] == src_region]
+            src_corners = [(src_region, i) for i in range(4)]
             
-            for dst_region in regions:
+            for dst_region in range(src_region+1, len(self.free_regions)):
                 if src_region == dst_region:
                     distances[(src_region, dst_region)] = 0.0
                     entry_exit_corners[(src_region, dst_region)] = (None, None)
                     continue
                 
                 # Get all corners in destination region
-                dst_corners = [n for n in G.nodes() if n[0] == dst_region]
+                dst_corners = [(dst_region, i) for i in range(4)]
                 
                 min_dist = float('inf')
                 best_entry = None
                 best_exit = None
                 
-                # Find shortest path between any corner in src to any corner in dst
-                for src_corner in src_corners:
-                    try:
-                        paths = nx.single_source_dijkstra_path_length(G, src_corner)
-                    except nx.NetworkXNoPath:
-                        continue
-                    
+                # Compute shortest distances from all src_corners in one call
+                distances_from_src, paths_from_src = nx.multi_source_dijkstra(G, src_corners, weight="weight")
+                
+                # Loop over all dst_corners and find the one with minimal distance
+                if dst_corners[0] in distances_from_src: # Only check one corner because if it is connected to src_corners, they all are
                     for dst_corner in dst_corners:
-                        if dst_corner in paths:
-                            dist = paths[dst_corner]
-                            if dist < min_dist:
-                                min_dist = dist
-                                best_exit = src_corner
-                                best_entry = dst_corner
+                        dist = distances_from_src[dst_corner]
+                        if dist < min_dist:
+                            min_dist = dist
+                            best_entry = dst_corner
+                            best_exit = paths_from_src[dst_corner][0]  # first node in path is the src
                 
                 if min_dist < float('inf'):
                     distances[(src_region, dst_region)] = min_dist
                     src_pos = G.nodes[best_exit]['pos']
                     dst_pos = G.nodes[best_entry]['pos']
                     entry_exit_corners[(src_region, dst_region)] = (src_pos, dst_pos)
-        
+                    
+                    # Distances are symmetric, no need to compute twice
+                    distances[(dst_region, src_region)] = min_dist
+                    entry_exit_corners[(dst_region, src_region)] = (dst_pos, src_pos)
+                    
         return distances, entry_exit_corners
     
     def _precompute_region_blockage_distances(self) -> Dict[Tuple[int, int], Tuple[float, Tuple[float, float]]]:
@@ -608,7 +699,7 @@ class ManhattanDistanceCalculator:
                         dist_p1_exit = abs(x1 - exit_corner[0]) + abs(y1 - exit_corner[1])
                         dist_entry_p2 = abs(entry_corner[0] - x2) + abs(entry_corner[1] - y2)
                         distances[i] = dist_p1_exit + self.region_distances[(r1, r2)] + dist_entry_p2
-        
+                        
         return distances
     
     def _find_region_for_point(self, point: Tuple[float, float]) -> int:

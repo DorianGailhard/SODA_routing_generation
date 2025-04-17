@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - override /dataset: file
+  - _self_
+
+name: test
+
+dataset:
+  name: test
+  
+spectral:
+  num_features: 2

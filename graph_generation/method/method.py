@@ -1,21 +1,20 @@
 from abc import ABC, abstractmethod
 
-import torch as th
 from torch.nn import Module
 
 
 class Method(ABC):
     """Interface for graph generation methods."""
 
-    def __init__(self, diffusion):
-        self.diffusion = diffusion
-
-    @abstractmethod
-    def sample_hypergraphs(self, target_size: th.Tensor, model: Module, sign_net: Module):
+    def __init__(self):
         pass
 
     @abstractmethod
-    def get_loss(self, batch, model: Module, sign_net: Module):
+    def run_episode(self, routings, model: Module, sign_net: Module, placement):
+        pass
+    
+    @abstractmethod
+    def run_test(self, routings, model: Module, sign_net: Module, placement):
         pass
 
     @property
@@ -24,5 +23,4 @@ class Method(ABC):
 
     def to(self, device):
         self._device = device
-        self.diffusion.to(device)
         return self

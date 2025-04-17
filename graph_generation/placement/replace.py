@@ -1,103 +1,181 @@
-import torch
+import torch as th
 import torch.nn.functional as F
 from torch.optim import Adam
 
-class RePlAce:
-    def __init__(self, grid_size=(100, 100), lr=0.1, steps=1000, sigma=5.0, 
-                 density_weight=1.0, wire_weight=0.1, device='cpu'):
-        self.grid_size = grid_size
+from .placement import Placement
+
+class RePlAce(Placement):
+    def __init__(self, num_iter=100, lr=0.1, wire_weight=1.0, density_weight=0.1):
+        self.num_iter = num_iter
         self.lr = lr
-        self.steps = steps
-        self.sigma = sigma
-        self.density_weight = density_weight
         self.wire_weight = wire_weight
-        self.device = device
+        self.density_weight = density_weight
     
-    def compute_density(self, positions, blockages_pos, blockages_size):
-        density = torch.zeros(self.grid_size, device=self.device)
-
-        # Convert positions to grid coordinates
-        grid_pos = positions.round().long()
-        valid_mask = ((grid_pos >= 0) & (grid_pos < torch.tensor(self.grid_size, device=self.device))).all(dim=1)
-        valid_pos = grid_pos[valid_mask]
+    def __call__(self, edge_index, node_type, floorplan_dim, 
+                 blockages_pos, blockages_size, init_positions, target_positions):
+        # Extract switch indices
+        switch_idx = th.where(node_type == 0)[0]
+        num_switches = len(switch_idx)
         
-        # Accumulate density
-        density.index_put_(
-            (valid_pos[:, 0], valid_pos[:, 1]),
-            torch.ones(valid_pos.shape[0], device=self.device),
-            accumulate=True
-        )
-
-        # Apply Gaussian smoothing using convolution
-        if self.sigma > 0:
-            kernel_size = int(2 * self.sigma) + 1
-            kernel = self.gaussian_kernel(kernel_size, self.sigma).to(self.device)
-            density = F.conv2d(density.unsqueeze(0).unsqueeze(0), kernel, padding=kernel_size // 2).squeeze()
-
-        # Apply blockage penalty
-        for pos, size in zip(blockages_pos, blockages_size):
-            x, y = int(pos[0]), int(pos[1])
-            w, h = int(size[0]), int(size[1])
-            density[x:x + w, y:y + h] += 100.0
-
-        return density
-
-    def gaussian_kernel(self, size, sigma):
-        coords = torch.arange(size, dtype=torch.float32) - size // 2
-        g = torch.exp(-0.5 * (coords / sigma) ** 2)
-        kernel = g[:, None] * g[None, :]
-        kernel /= kernel.sum()
-        return kernel.unsqueeze(0).unsqueeze(0)  # Shape: (1, 1, size, size)
-
-    def compute_wirelength(self, positions, edge_index):
-        if edge_index.shape[1] == 0:
-            return torch.tensor(0.0, device=self.device)
-
-        src, dst = positions[edge_index[0]], positions[edge_index[1]]
-        return torch.sum(torch.abs(src - dst))
-
-    def avoid_blockages(self, positions, blockages_pos, blockages_size):
-        for i, pos in enumerate(positions):
-            for b_pos, b_size in zip(blockages_pos, blockages_size):
-                bx, by = b_pos
-                bw, bh = b_size
-                if bx <= pos[0] <= bx + bw and by <= pos[1] <= by + bh:
-                    # Push away from blockage
-                    direction = (pos - torch.tensor([bx + bw / 2, by + bh / 2], device=self.device)).sign()
-                    positions[i] += direction * 2  # Small push
-        return torch.clamp(positions, 0, torch.tensor(self.grid_size, device=self.device) - 1)
-
-    def __call__(self, edge_index, node_type, blockages_pos, blockages_size):
+        # Initialize switch positions
+        switch_positions = th.rand((num_switches, 2), device=self.device) * \
+                          th.tensor(floorplan_dim, device=self.device)
+        switch_positions = switch_positions.requires_grad_(True)
+        
+        # Precompute all connection indices
+        src, dst = edge_index
+        
+        # Switch-to-switch connections
         switch_mask = node_type == 0
-        switch_positions = torch.rand((switch_mask.sum(), 2), device=self.device) * \
-                           torch.tensor(self.grid_size, device=self.device)
-        switch_positions.requires_grad = True
-
+        s2s_mask = switch_mask[src] & switch_mask[dst]
+        s2s_src = th.searchsorted(switch_idx, src[s2s_mask])
+        s2s_dst = th.searchsorted(switch_idx, dst[s2s_mask])
+        
+        # Initiator-to-switch connections
+        init_mask = node_type == 1
+        i2s_mask = init_mask[src] & switch_mask[dst]
+        i2s_src = src[i2s_mask] - init_mask.nonzero().min()  # init positions index
+        i2s_dst = th.searchsorted(switch_idx, dst[i2s_mask])  # switch positions index
+        
+        # Switch-to-target connections
+        target_mask = node_type == 2
+        s2t_mask = switch_mask[src] & target_mask[dst]
+        s2t_src = th.searchsorted(switch_idx, src[s2t_mask])  # switch positions index
+        s2t_dst = dst[s2t_mask] - target_mask.nonzero().min()  # target positions index
+        
+        # Bound positions within the floorplan
+        max_pos = th.tensor(floorplan_dim, device=self.device)
+        min_pos = th.zeros_like(max_pos)
+        
         optimizer = Adam([switch_positions], lr=self.lr)
-        best_positions, best_loss = None, float('inf')
-
-        # Remap edges
-        switch_indices = torch.where(switch_mask)[0]
-        switch_map = {orig_idx.item(): new_idx for new_idx, orig_idx in enumerate(switch_indices)}
-        remapped_edges = torch.stack([torch.tensor([switch_map[i.item()] for i in edge_index[0]]),
-                                      torch.tensor([switch_map[i.item()] for i in edge_index[1]])], dim=0)
-
-        for step in range(self.steps):
+        for iter in range(self.num_iter):
             optimizer.zero_grad()
             
-            density = self.compute_density(switch_positions, blockages_pos, blockages_size)
-            density_cost = torch.sum(density * density)
-            wire_cost = self.compute_wirelength(switch_positions, remapped_edges)
-            loss = self.density_weight * density_cost + self.wire_weight * wire_cost
+            # Switch-to-switch wirelength
+            s2s_wl = th.sum(
+                th.abs(switch_positions[s2s_src] - switch_positions[s2s_dst])
+            ) if len(s2s_src) > 0 else 0.0
             
-            loss.backward()
+            # Initiator-to-switch wirelength
+            i2s_wl = th.sum(
+                th.abs(init_positions[i2s_src] - switch_positions[i2s_dst])
+            ) if len(i2s_src) > 0 else 0.0
+            
+            # Switch-to-target wirelength
+            s2t_wl = th.sum(
+                th.abs(switch_positions[s2t_src] - target_positions[s2t_dst])
+            ) if len(s2t_src) > 0 else 0.0
+            
+            total_wl = s2s_wl + i2s_wl + s2t_wl
+            
+            # Density cost (switch positions only)
+            density = self.compute_switch_density(
+                switch_positions, 
+                floorplan_dim,
+                blockages_pos,
+                blockages_size,
+                init_positions,
+                target_positions
+            )
+            
+            # Total cost
+            cost = self.wire_weight * total_wl + self.density_weight * density
+            cost.backward()
             optimizer.step()
-
-            with torch.no_grad():
-                switch_positions.data = self.avoid_blockages(switch_positions, blockages_pos, blockages_size)
-
-                if loss.item() < best_loss:
-                    best_loss = loss.item()
-                    best_positions = switch_positions.clone()
-
-        return best_positions
+            
+            # Apply floorplan constraints
+            with th.no_grad():
+                switch_positions.data = switch_positions.clamp(
+                    min_pos, max_pos)
+            
+        positions = th.zeros((node_type.size(0), 2), device=self.device)
+        positions[node_type == 0] = switch_positions
+        positions[node_type == 1] = init_positions
+        positions[node_type == 2] = target_positions
+        print(check_blockage_violations(positions, node_type, blockages_pos, blockages_size))
+        return switch_positions.detach()
+    
+    def compute_switch_density(self, switch_positions, floorplan_dim,
+                         blockages_pos, blockages_size,
+                         init_positions, target_positions):
+        """
+        Simple density computation that only pushes switches away from blockages.
+        Returns always-positive density cost.
+        """
+        device = switch_positions.device
+        density_cost = th.tensor(0.0, device=device)
+        
+        # Convert to float32 if needed
+        blockages_pos = blockages_pos.float()
+        blockages_size = blockages_size.float()
+        switch_positions = switch_positions.float()
+        
+        for i in range(len(blockages_pos)):
+            bl_pos = blockages_pos[i]
+            bl_size = blockages_size[i]
+            bl_center = bl_pos + bl_size/2
+            
+            # Vector from switches to blockage center
+            delta = switch_positions - bl_center
+            
+            # Normalized distance (0 at blockage edge, 1 at center)
+            dist_x = th.abs(delta[:, 0]) / (bl_size[0]/2)
+            dist_y = th.abs(delta[:, 1]) / (bl_size[1]/2)
+            
+            # Inside blockage mask (either dimension inside)
+            inside = (dist_x < 1.0) & (dist_y < 1.0)
+            
+            # Cost increases as switches get closer to center
+            # Max penalty at center (1.0), 0 at edges
+            penalty = (1.0 - th.maximum(dist_x, dist_y)) * inside.float()
+            
+            # Accumulate cost (will be 0 outside blockages)
+            density_cost += th.sum(penalty)
+        
+        return density_cost
+    
+def check_blockage_violations(positions, node_type, blockages_pos, blockages_size):
+    """
+    Check how many nodes are inside blockages, categorized by node type.
+    
+    Args:
+        positions: [N, 2] tensor of node positions
+        node_type: [N] tensor where 0=switch, 1=initiator, 2=target
+        blockages_pos: [B, 2] positions of blockages (bottom-left corners)
+        blockages_size: [B, 2] sizes of blockages (width, height)
+        
+    Returns:
+        violation_counts: dict with counts for each node type
+    """
+    violation_counts = {
+        'switch': 0,
+        'initiator': 0,
+        'target': 0
+    }
+    
+    # Convert to numpy for easier handling (if using th tensors)
+    if th.is_tensor(positions):
+        positions = positions.detach().cpu().numpy()
+    if th.is_tensor(node_type):
+        node_type = node_type.detach().cpu().numpy()
+    if th.is_tensor(blockages_pos):
+        blockages_pos = blockages_pos.detach().cpu().numpy()
+    if th.is_tensor(blockages_size):
+        blockages_size = blockages_size.detach().cpu().numpy()
+    
+    for i, pos in enumerate(positions):
+        node_t = node_type[i]
+        type_name = 'switch' if node_t == 0 else 'initiator' if node_t == 1 else 'target'
+        
+        for blockage_idx in range(len(blockages_pos)):
+            bl_pos = blockages_pos[blockage_idx]
+            bl_size = blockages_size[blockage_idx]
+            bl_max = bl_pos + bl_size
+            
+            # Check if point is inside this blockage
+            if (pos[0] >= bl_pos[0] and pos[0] <= bl_max[0] and
+                pos[1] >= bl_pos[1] and pos[1] <= bl_max[1]):
+                violation_counts[type_name] += 1
+                break  # only count once even if in multiple blockages
+    
+    return violation_counts
