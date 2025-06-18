@@ -3,6 +3,8 @@ from torch.nn import Module
 from torch_scatter import scatter
 from torch_sparse import SparseTensor
 
+from .data import Routing
+
 from .method import Method
 
 
@@ -18,7 +20,7 @@ class Expansion(Method):
         self.emb_features = emb_features
 
 
-    def run_episode(self, routings, model: Module, sign_net: Module, placement, depth_episode):
+    def run_episode(self, routings, model: Module, sign_net: Module, placement, depth_episode, return_routing=False):
         """Samples a batch of routings."""
         # Init the batch
         adj = block_diag_sparse([routing.init_adj for routing in routings])
@@ -71,22 +73,25 @@ class Expansion(Method):
             
             if node_expansion.max() <= 1:
                 break
+            
+        if return_routing:
+            adjs, node_types = unbatch_adj(adj, batch, node_type)
+            generated_samples = []
+            
+            for i in range(len(adjs)):
+                sample = {
+                        "floorplan_size": routings[i].floorplan_dim,
+                        "blockages_positions": routings[i].blockages_positions,
+                        "blockages_dimensions": routings[i].blockages_dimensions,
+                        "graph": Routing.torch_sparse_to_routing(adjs[i], node_types[i], switch_positions[i])
+                    }
+                
+                generated_samples.append(sample)
+            
+            return th.stack(reward_each_step), th.stack(probability_each_step), generated_samples
+        else:
+            return th.stack(reward_each_step), th.stack(probability_each_step)
         
-        return th.stack(reward_each_step), th.stack(probability_each_step)
-    
-    def run_test(self, routings, model: Module, sign_net: Module, placement, depth_episode):
-        #
-          """      
-        # return routings      
-        # First group nodes from the same graph together (augmented adj computation is a bit complicated and the indices are not necessarily contiguous)
-        sort_indices = th.argsort(batch)
-        adj = adj[sort_indices, :][:, sort_indices]
-        node_type = node_type[sort_indices]        
-        
-        adjs, node_types = unbatch_adj(adj, batch, node_type)
-        routings = [Routing.torch_sparse_to_routing(adj, node_type, switch_positions)]
-        
-        return reward_each_step, probability_each_step, reward_terms"""
     
     def expand(
         self,

@@ -92,6 +92,8 @@ class Routing:
         positions[node_type == 2] = self.target_positions
         
         # Create nodes
+        type_for_label = {0: "switch", 1: "init", 2: "target"}
+        
         non_route_mask = node_type != 3
         node_indices = th.where(non_route_mask)[0]
         node_attrs = {
@@ -99,6 +101,7 @@ class Routing:
                 'T': node_type[i].item(),
                 'x': positions[i][0],
                 'y': positions[i][1],
+                'label': type_for_label[i.item()] + i.item()
             } for i in node_indices
         }
         
