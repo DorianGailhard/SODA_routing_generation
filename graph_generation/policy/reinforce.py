@@ -49,7 +49,7 @@ class Reinforce:
         batch_size, num_steps = rewards.shape
     
         # Step 1: Multiply by the gamma powers (gamma^0, gamma^1, ..., gamma^(num_steps-1))
-        gamma_powers = self.gamma ** torch.arange(num_steps, device=rewards.device).unsqueeze(1)
+        gamma_powers = self.gamma ** torch.arange(num_steps, device=rewards.device).unsqueeze(0)
         rewards_with_gamma = rewards * gamma_powers
         
         # Step 1: Reverse the rewards tensor

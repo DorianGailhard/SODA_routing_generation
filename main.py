@@ -52,6 +52,7 @@ def get_expansion_items(cfg: DictConfig):
 
     # Method
     method = gg.method.Expansion(
+        batch_size=cfg.training.batch_size,
         spectrum_extractor=spectrum_extractor,
         emb_features=cfg.model.emb_features,
     )
@@ -80,16 +81,17 @@ def get_expansion_items(cfg: DictConfig):
 @hydra.main(config_path="config", config_name="config", version_base="1.3")
 def main(cfg: DictConfig):
     # Fix random seeds
-    random.seed(0)
-    np.random.seed(0)
-    th.manual_seed(0)
+    seed = 1
+    random.seed(seed)
+    np.random.seed(seed)
+    th.manual_seed(seed)
 
-    # routings
+    # routing
     if cfg.dataset.load:
         with open(Path("./data") / f"{cfg.dataset.name}.pkl", "rb") as f:
-            routings = pickle.load(f)
+            routing = pickle.load(f)
 
-    data = [gg.data.Routing(routing) for routing in routings]
+    data = gg.data.Routing(routing)
 
     # Metrics
     validation_metrics = [
@@ -111,7 +113,7 @@ def main(cfg: DictConfig):
         method=method_items["method"],
         placement=method_items["placement"],
         policy_optimizer=method_items["policy_optimizer"],
-        routings=data,
+        routing=data,
         metrics=validation_metrics,
         cfg=cfg,
     )

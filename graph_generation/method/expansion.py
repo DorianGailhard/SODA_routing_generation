@@ -3,48 +3,50 @@ from torch.nn import Module
 from torch_scatter import scatter
 from torch_sparse import SparseTensor
 
-from .data import Routing
-
 from .method import Method
-
 
 class Expansion(Method):
     """Routing generation method generating graphs by local expansion."""  
 
     def __init__(
         self,
+        batch_size,
         spectrum_extractor,
         emb_features,
     ):
+        self.batch_size = batch_size
         self.spectrum_extractor = spectrum_extractor
         self.emb_features = emb_features
 
 
-    def run_episode(self, routings, model: Module, sign_net: Module, placement, depth_episode, return_routing=False):
+    def run_episode(self, routing, model: Module, sign_net: Module, placement, depth_episode, return_routing=False):
         """Samples a batch of routings."""
         # Init the batch
-        adj = block_diag_sparse([routing.init_adj for routing in routings])
-        adj_no_route_node = block_diag_sparse([routing.init_adj_no_route_node for routing in routings])
-        batch = th.repeat_interleave(th.arange(len(routings), device=self.device, dtype=th.int64), th.tensor([routing.init_node_type.shape[0] for routing in routings], device=self.device))
+        adj = block_diag_sparse([routing.init_adj]*self.batch_size)
+        batch = th.repeat_interleave(th.arange(self.batch_size, device=self.device, dtype=th.int64), th.tensor(routing.init_node_type.shape[0], device=self.device))
         
-        node_expansion = th.ones(len(routings), dtype=th.int, device=self.device)
-        node_pred_previous = th.zeros(len(routings), device=self.device)
+        switch_expansion = th.ones(self.batch_size, dtype=th.int, device=self.device)
+        switch_pred_previous = th.zeros(self.batch_size, device=self.device)
         
-        node_type = th.concatenate([routing.init_node_type for routing in routings])
+        node_type = th.concatenate([routing.init_node_type]*self.batch_size)
+
+        offset = routing.init_route_id.max().item() + 1
+        route_id = th.cat([routing.init_route_id + i * offset for i in range(self.batch_size)])
+        route_id[node_type != 3] = -1
         
-        init_positions = th.concatenate([routing.init_positions for routing in routings], dim=0)
-        target_positions = th.concatenate([routing.target_positions for routing in routings], dim=0)
+        init_positions = th.concatenate([routing.init_positions]*self.batch_size, dim=0)
+        target_positions = th.concatenate([routing.target_positions]*self.batch_size, dim=0)
         
         # Init switch positions
         switch_positions = [ placement(
             edge_index=th.stack(adj.coo()[:2], dim=0),
             node_type=node_type,
-            floorplan_dim=routings[i].floorplan_dim,
-            blockages_pos=routings[i].blockages_positions,
-            blockages_size=routings[i].blockages_dimensions,
-            init_positions=routings[i].init_positions,
-            target_positions=routings[i].target_positions,
-            ) for i, (adj, node_type) in enumerate(zip(*unbatch_adj(adj_no_route_node, batch[node_type != 3], node_type[node_type != 3]))) ]
+            floorplan_dim=routing.floorplan_dim,
+            blockages_pos=routing.blockages_positions,
+            blockages_size=routing.blockages_dimensions,
+            init_positions=routing.init_positions,
+            target_positions=routing.target_positions,
+            ) for adj, node_type in zip(*unbatch_adj(remove_route_nodes(adj, node_type), batch[node_type != 3], node_type[node_type != 3], self.batch_size)) ]
 
         # Store rewards and probs
         reward_each_step = []
@@ -52,14 +54,14 @@ class Expansion(Method):
         
         # Sample
         for i in range(depth_episode):
-            adj, adj_no_route_node, batch, node_expansion, node_pred_previous, node_type, reward, prob, switch_positions = self.expand(
+            adj, batch, switch_expansion, switch_pred_previous, node_type, route_id, reward, prob, switch_positions = self.expand(
                 adj,
-                adj_no_route_node,
-                routings,
+                routing,
                 batch,
-                node_expansion,
-                node_pred_previous,
+                switch_expansion,
+                switch_pred_previous,
                 node_type,
+                route_id,
                 init_positions,
                 target_positions,
                 switch_positions,
@@ -71,37 +73,37 @@ class Expansion(Method):
             reward_each_step.append(reward)
             probability_each_step.append(prob)
             
-            if node_expansion.max() <= 1:
+            if switch_expansion.max() <= 1:
                 break
             
         if return_routing:
-            adjs, node_types = unbatch_adj(adj, batch, node_type)
+            adjs, node_types = unbatch_adj(adj, batch, node_type, self.batch_size)
             generated_samples = []
             
             for i in range(len(adjs)):
                 sample = {
-                        "floorplan_size": routings[i].floorplan_dim,
-                        "blockages_positions": routings[i].blockages_positions,
-                        "blockages_dimensions": routings[i].blockages_dimensions,
-                        "graph": Routing.torch_sparse_to_routing(adjs[i], node_types[i], switch_positions[i])
+                        "floorplan_size": tuple(routing.floorplan_dim),
+                        "blockages_positions": routing.blockages_positions.cpu().numpy(),
+                        "blockages_dimensions": routing.blockages_dimensions.cpu().numpy(),
+                        "graph": routing.torch_sparse_to_routing(adjs[i], node_types[i], switch_positions[i])
                     }
                 
                 generated_samples.append(sample)
             
-            return th.stack(reward_each_step), th.stack(probability_each_step), generated_samples
+            return th.stack(reward_each_step, dim=1), th.stack(probability_each_step, dim=1), generated_samples
         else:
-            return th.stack(reward_each_step), th.stack(probability_each_step)
+            return th.stack(reward_each_step, dim=1), th.stack(probability_each_step, dim=1)
         
     
     def expand(
         self,
         adj_reduced,
-        adj_no_route_node_reduced,
-        routings,
+        routing,
         batch_reduced,
-        node_expansion,
-        node_pred_previous,
+        switch_expansion,
+        switch_pred_previous,
         node_type_reduced,
+        route_id_reduced,
         init_positions,
         target_positions,
         switch_positions_reduced,
@@ -109,18 +111,25 @@ class Expansion(Method):
         sign_net: Module,
         placement,
     ):
-        """Expands a routing by a single level."""        
+        """Expands a routing by a single level."""   
         # Construct the new routing
         # Expand the chosen node
-        node_map = th.repeat_interleave(
-            th.arange(0, (node_type_reduced == 0).sum(), device=self.device), node_expansion
+        all_expansion = th.ones_like(node_type_reduced, dtype=switch_expansion.dtype)
+        all_expansion[node_type_reduced == 0] = switch_expansion
+        
+        switch_map = th.repeat_interleave(
+            th.arange(0, (node_type_reduced == 0).sum(), device=self.device), switch_expansion
         ) # Duplicate switch indices
         
-        # Add the rest of the graph (node map is indices only for switches)
-        all_node_map = th.cat([node_map, th.arange(node_expansion.size(0), adj_reduced.size(0), device=self.device)])
+        all_node_map = th.repeat_interleave(
+            th.arange(0, node_type_reduced.size(0), device=self.device), all_expansion
+        ) # Duplicate node indices
         
         batch = batch_reduced[all_node_map]
         node_type = node_type_reduced[all_node_map]
+        route_id = route_id_reduced[all_node_map]
+        
+        new_type0 = th.where(all_expansion[all_node_map] == 2)[0]
 
         expansion_matrix = SparseTensor(
             row=th.arange(all_node_map.size(0), device=self.device),
@@ -128,19 +137,21 @@ class Expansion(Method):
             value=th.ones(all_node_map.size(0), device=self.device),
         )
         
-        adj_augmented, adj_no_route_node_augmented, number_new_route_nodes, new_batch = self.get_augmented_routing(adj_reduced, adj_no_route_node_reduced, expansion_matrix, node_type, batch)
+        adj_augmented, new_batch, new_route_id = self.get_augmented_routing(adj_reduced, expansion_matrix, node_type, route_id, batch)
         augmented_edge_index = th.stack(adj_augmented.coo()[:2], dim=0)
         
         # Add indices for the new route nodes inside the clusters
         node_type = th.cat(
-            [node_type, 3*th.ones(number_new_route_nodes, device=self.device)]
+            [node_type, 3*th.ones(new_route_id.size(0), device=self.device)]
         )
         batch = th.cat(
             [batch, new_batch]
         )
+        route_id = th.cat(
+            [route_id, new_route_id]
+        )
         
-        switch_positions = th.cat(switch_positions_reduced, dim=0)[node_map]
-        
+        switch_positions = th.cat(switch_positions_reduced, dim=0)[switch_map]
         
         
         
@@ -153,7 +164,7 @@ class Expansion(Method):
                         dtype=th.float32,
                         device=self.device,
                     )
-                    for adj in unbatch_adj(adj_augmented, batch, node_type)[0]
+                    for adj in unbatch_adj(adj_augmented, batch, node_type, self.batch_size)[0]
                 ]
             )
             node_emb = sign_net(
@@ -168,18 +179,13 @@ class Expansion(Method):
         
         
         # Decide next actions
-        # Get indices of expanded switches
-        new_type0 = th.repeat_interleave(th.arange(th.sum(node_type_reduced == 0), device=self.device)[node_expansion == 2], 2)
-        new_type0[1::2] += 1
-        
-        routes_two_steps, routes_three_steps, routes_two_steps_no_route_nodes, routes_three_steps_no_route_nodes = self.get_routes_to_predict(adj_augmented, node_type, number_new_route_nodes, new_type0)
-        
+        routes_two_steps, routes_three_steps = self.get_routes_to_predict(adj_augmented, node_type, route_id, new_route_id.size(0), new_type0)
         edge_index_to_predict = th.cat([
                                     routes_two_steps.reshape(-1, 2),
                                     routes_three_steps.reshape(-1, 2)
-                                ], dim=0).t()
-
-        node_pred, route_edge_pred = model(
+                                ], dim=0).t()        
+        
+        switch_pred, route_edge_pred = model(
             edge_index=augmented_edge_index,
             edge_index_to_predict=edge_index_to_predict,
             batch=batch,
@@ -191,28 +197,31 @@ class Expansion(Method):
             node_emb=node_emb,
         )
         
-        node_pred = node_pred.float().squeeze(1)
+        switch_pred = switch_pred.float().squeeze(1)
         route_edge_pred = route_edge_pred.float().squeeze(1)
         
         # Choose actions for next step
         # Which switch to expand for next expansion (one per sample)
-        node_expansion = th.ones_like(node_pred, dtype=th.long)
+        switch_expansion = th.ones_like(switch_pred, dtype=th.long)
     
         size = scatter(th.ones_like(batch[node_type == 0]), batch[node_type == 0])
         node_range_end = size.cumsum(0)
         node_range_start = node_range_end - size
 
-        for i in range(len(routings)):
+        for i in range(self.batch_size):
             new_node_idx = (
                 th.argmax(
-                    node_pred[node_range_start[i] : node_range_end[i]]
+                    switch_pred[node_range_start[i] : node_range_end[i]]
                 )
                 + node_range_start[i]
             )
-            node_expansion[new_node_idx] = 2
+            switch_expansion[new_node_idx] = 2
             
+        
+        switch_pred = switch_pred[switch_expansion == 2] # Extract predictions for expanded nodes (one per sample)
+                                                         # We keep probs for switches even if they are disconnected
+                                                         
         # Which edges to keep
-        # Compute the predicted prob for each possiblity for each route to predict as mean(pred of edges composing it)
         n = node_type.size(0)
 
         # Map edge to its prediction index in the tensor
@@ -222,10 +231,10 @@ class Expansion(Method):
         edge_id_to_edge_num[edge_id] = th.arange(edge_id.size(0), device=self.device)
         
         # Extract edges to predict
-        edge_num_to_num_in_pred = th.zeros_like(edge_id_to_edge_num)
+        edge_num_to_num_in_pred = th.full((n * n,), -1, dtype=th.long, device=self.device)
         edge_num_to_num_in_pred[edge_index_to_predict[0]*n + edge_index_to_predict[1]] = th.arange(edge_index_to_predict.size(1), device=self.device)
         
-        # Compute probabiliites
+        # Compute the predicted prob for each possiblity for each route to predict as mean(pred of edges composing it)
         # Compute probabilities for two-step routes
         if routes_two_steps.numel() > 0:
            # Convert edges to edge IDs: last dimension [2] -> edge_id
@@ -275,7 +284,8 @@ class Expansion(Method):
             chosen_edge_index = routes_two_steps[:, indices].reshape(-1, 2)
             route_selection_pred = two_step_probs[indices]
             route_selection_batch = batch[ routes_two_steps[0, indices, 0] ]
-            
+
+            # Three steps
             indices = (best_routes >= 2).nonzero(as_tuple=True)[0]
             values = best_routes[indices]
             
@@ -302,102 +312,58 @@ class Expansion(Method):
         adj = SparseTensor.from_edge_index(
             augmented_edge_index[:, edge_selection == 1],
             sparse_sizes=adj_augmented.sizes(),
+            edge_attr = th.ones(th.sum(edge_selection == 1), device=edge_selection.device)
         )
         
-        # Remove disconnected switches route nodes
+        # Remove disconnected switches and route nodes
         adj, nodes_kept = self.remove_isolated_nodes(adj, node_type)
+        switch_kept = th.isin(th.nonzero(node_type == 0, as_tuple=True)[0], nodes_kept)
+        
         node_type = node_type[nodes_kept]
         batch = batch[nodes_kept]
-        node_expansion = node_expansion[nodes_kept[node_type == 0]]
-        node_pred = node_pred[nodes_kept[node_type == 0]]
-
-
-        # Update the adjacency matrix without route node
-        n = adj_no_route_node_augmented.size(0)
-        augmented_edge_index = th.stack(adj_no_route_node_augmented.coo()[:2], dim=0)
-
-        edge_id = augmented_edge_index[0] * n + augmented_edge_index[1]
-        edge_id_to_edge_num = th.full((n * n,), -1, dtype=th.long, device=self.device)
-        edge_id_to_edge_num[edge_id] = th.arange(edge_id.size(0), device=self.device)
-
-        # Identify corresponding selected edges
-        edge_index_to_predict = th.cat([
-                                    routes_two_steps_no_route_nodes.reshape(-1, 2),
-                                    routes_three_steps_no_route_nodes.reshape(-1, 2)
-                                ], dim=0).t()
-            
-        if edge_index_to_predict.numel() > 0:
-            # Two steps
-            indices = (best_routes < 2).nonzero(as_tuple=True)[0]
-            values = best_routes[indices]
-            
-            indices = indices*2 + values
-            chosen_edge_index = routes_two_steps_no_route_nodes[:, indices].reshape(-1, 2)
-            
-            
-            indices = (best_routes >= 2).nonzero(as_tuple=True)[0]
-            values = best_routes[indices]
-            
-            indices = indices*2 - 2 + values
-            chosen_edge_index = th.cat([ chosen_edge_index, routes_three_steps_no_route_nodes[:, indices].reshape(-1, 2) ])
-            
-            
-            # Construct the edge selection vector            
-            edge_selection = th.ones(augmented_edge_index.size(1), device=self.device)
-            edge_selection[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]] = 0
-            edge_selection[edge_id_to_edge_num[chosen_edge_index[:, 0] * n + chosen_edge_index[:, 1]]] = 1
-        else:
-            edge_selection = th.ones(augmented_edge_index.size(1), device=self.device)
-            
+        switch_expansion = switch_expansion[switch_kept]
+        route_id = route_id[nodes_kept]
         
-        adj_no_route_node = SparseTensor.from_edge_index(
-            augmented_edge_index[:, edge_selection == 1],
-            sparse_sizes=adj_no_route_node_augmented.sizes(),
-        )
-        
-        adj_no_route_node = adj_no_route_node[nodes_kept[node_type != 3], :][:, nodes_kept[node_type != 3]]
-
         
         
         # Get reward
         # get placement
         switch_positions = [ placement(
-                edge_index=th.stack(adj_no_route_node.coo()[:2], dim=0),
+                edge_index=th.stack(adj.coo()[:2], dim=0),
                 node_type=node_type,
-                floorplan_dim=routings[i].floorplan_dim,
-                blockages_pos=routings[i].blockages_positions,
-                blockages_size=routings[i].blockages_dimensions,
-                init_positions=routings[i].init_positions,
-                target_positions=routings[i].target_positions,
-            ) for i, (adj, node_type) in enumerate(zip(*unbatch_adj(adj_no_route_node, batch[node_type != 3], node_type[node_type != 3])))
+                floorplan_dim=routing.floorplan_dim,
+                blockages_pos=routing.blockages_positions,
+                blockages_size=routing.blockages_dimensions,
+                init_positions=routing.init_positions,
+                target_positions=routing.target_positions,
+            ) for i, (adj, node_type) in enumerate(zip(*unbatch_adj(remove_route_nodes(adj, node_type), batch[node_type != 3], node_type[node_type != 3], self.batch_size)))
         ]
         
         # Once we have the routing / placement, compute reward and probability for the chosen action
-        wirelength = th.stack(
-            [ routings[i].get_wirelength(adj_sample, node_type_sample, switch_positions[i], routelength=False)
-            for i, (adj_sample, node_type_sample) in enumerate(zip(*unbatch_adj(adj, batch, node_type))) ],
-        dim=0)
+        wirelength = th.tensor(
+            [ routing.get_wirelength(adj_sample, node_type_sample, switch_positions[i], routelength=False)
+            for i, (adj_sample, node_type_sample) in enumerate(zip(*unbatch_adj(adj, batch, node_type, self.batch_size))) ],
+        dtype=th.float, device=self.device)
         
-        routelength = th.stack(
-            [ routings[i].get_wirelength(adj_sample, node_type_sample, switch_positions[i], routelength=True)
-            for i, (adj_sample, node_type_sample) in enumerate(zip(*unbatch_adj(adj, batch, node_type))) ],
-        dim=0)
-        
-        node_pred = node_pred[node_expansion == 2] # Extract predictions for expanded nodes (one per sample)
+        routelength = th.tensor(
+            [ routing.get_wirelength(adj_sample, node_type_sample, switch_positions[i], routelength=True)
+            for i, (adj_sample, node_type_sample) in enumerate(zip(*unbatch_adj(adj, batch, node_type, self.batch_size))) ],
+        dtype=th.float, device=self.device)
+
         prob = th.stack([ th.cat(
-                [node_pred_previous[i].view(-1),
+                [switch_pred_previous[i].view(-1),
                  
                  route_selection_pred[route_selection_batch == i]
                  # Extract routes for this specific batch
                  
                  ]).mean() # = mean(pred_expanded_node, pred_chosen_route1, pred_chosen_route2, ...)
             
-            for i in range (len(routings)) # For each sample
+            for i in range (self.batch_size) # For each sample
         ])
         
         reward = wirelength + 0.5*routelength
         
-        return adj, adj_no_route_node, batch, node_expansion, node_pred, node_type, reward, prob, switch_positions
+        return adj, batch, switch_expansion, switch_pred, node_type, route_id, reward, prob, switch_positions
     
     
     def remove_isolated_nodes(self, adj_matrix, node_type):
@@ -439,21 +405,11 @@ class Expansion(Method):
         return new_adj, final_nodes
 
 
-    def get_augmented_routing(self, adj_reduced, adj_no_route_node_reduced, expansion_matrix, node_type, batch):
+    def get_augmented_routing(self, adj_reduced, expansion_matrix, node_type, route_id, batch):
         """Returns the expanded adjacency matrix: first switches are duplicated (expanded), then additional route nodes are created between the two children of a duplication.
 
         All edge weights are set to 1.
-        """
-        # For graph without route nodes
-        n_route_nodes = (node_type == 3).sum()
-        expansion_matrix_no_route_node = expansion_matrix[:-n_route_nodes, :][:, :-n_route_nodes]
-        adj_no_route_node_augmented = (
-            expansion_matrix_no_route_node @ adj_no_route_node_reduced.set_diag(1) @ expansion_matrix_no_route_node.t()
-        ).remove_diag()
-        adj_no_route_node_augmented = adj_no_route_node_augmented.set_value(
-            th.ones(adj_no_route_node_augmented.nnz(), device=self.device), layout="coo"
-        )
-        
+        """        
         # For graph with route nodes
         # Step 1: Compute the augmented adjacency matrix
         adj_augmented = (
@@ -466,8 +422,8 @@ class Expansion(Method):
         expanded_clusters = th.where(expansion_matrix.sum(dim=0) > 1)[0]
         children_nodes = row[th.isin(col, expanded_clusters)]
         
-        num_new_nodes = 0
         new_batch = th.empty(0, device=self.device, dtype=th.int64)
+        new_route_id = th.empty(0, device=self.device, dtype=th.int64)
         
         if len(children_nodes) > 0:
             # Step 3: Find all forward-connected nodes for expanded clusters (ie child of the cluster -> other node)
@@ -504,7 +460,6 @@ class Expansion(Method):
                 B_row = th.cat([B_row, children_id])
                 B_col = th.cat([B_col, route_node_id])
                 
-                
                 # For C
                 row, col, _ = adj_augmented[nodes_to_duplicate, :].coo()
                 mask = (node_type[col] != 0)
@@ -532,12 +487,14 @@ class Expansion(Method):
                 )
                 
                 new_batch = batch[nodes_to_duplicate]
+                new_route_id = route_id[nodes_to_duplicate]
                 
-        return adj_augmented, adj_no_route_node_augmented, num_new_nodes, new_batch
+        return adj_augmented, new_batch, new_route_id
     
     def get_routes_to_predict(self,
                               adj: SparseTensor,
                               node_type: th.Tensor,
+                              route_id: th.Tensor,
                               num_new_nodes: int,
                               new_type0: th.Tensor):
         """
@@ -545,9 +502,10 @@ class Expansion(Method):
         
         Args:
             adj: SparseTensor of edges
-            node_type: Tensor where 1=type1, 2=type2, 3=type3, 4=type0
-            num_new_nodes: Number of new type3 nodes per cluster
-            new_type0: Tensor containing consecutive pairs of type0 nodes [c1_t0a, c1_t0b, c2_t0a, c2_t0b, ...]
+            node_type: Tensor where 0=switch, 1=init, 2=target, 3=route node
+            route_id: Tensor identifying route nodes to their corresponding route
+            num_new_nodes: Number of new type3 nodes that are in the middle of the clusters (their indices are appended at the end of the indices)
+            new_type0: Children of switch expansions [c1_t0a, c1_t0b, c2_t0a, c2_t0b, ...]
         
         Returns:
             Two list of lists (one for graph with route nodes and one without) where:
@@ -563,6 +521,10 @@ class Expansion(Method):
         filter_before = th.isin(col, new_type0) & ~th.isin(row, new_type3_nodes)
         type3_before = row[filter_before]
         
+        # Extract type 3 nodes that have connections new type0 -> type3, and that are not in the middle of the expanded cluster
+        filter_after = th.isin(row, new_type0) & ~th.isin(col, new_type3_nodes)
+        type3_after = col[filter_after]
+        
         # Duplicate new type0 nodes to have one for each route
         new_type0_duplicated = col[filter_before]
         
@@ -572,10 +534,20 @@ class Expansion(Method):
         # Duplicate twice new type3 nodes, one for the route with child1 -> child2, the other for child2 -> child1
         new_type3_nodes_duplicated =  th.repeat_interleave(new_type3_nodes, 2)
         
-        # Extract type 3 nodes that have connections new type0 -> type3, and that are not in the middle of the expanded cluster
-        filter_after = th.isin(row, new_type0) & ~th.isin(col, new_type3_nodes)
-        type3_after = col[filter_after].sort()[0]
+        # Align indices, middle and after are already aligned by construction, but before is not
+        route_id_before = route_id[type3_before]
+        route_id_after = route_id[type3_after]
+        route_id_middle = route_id[new_type3_nodes_duplicated]
         
+        max_id = route_id_before.max().item() + 1 if route_id_before.size(0) > 0 else 0
+        position_map = th.empty(max_id, dtype=th.long, device=route_id_before.device)
+        
+        position_map[route_id_after] = th.arange(route_id_after.size(0), device=route_id_after.device)
+        type3_after = type3_after[position_map[route_id_before]]
+        
+        position_map[route_id_middle] = th.arange(route_id_middle.size(0), device=route_id_middle.device)
+        new_type3_nodes_duplicated = new_type3_nodes_duplicated[position_map[route_id_before]]
+
         # Construct the routes, we have to separate routes of different lengths as tensors are of constant dimensions
         # type3 before -> type0 -> type3 after
         routes_two_steps = th.stack((
@@ -589,70 +561,9 @@ class Expansion(Method):
             th.stack([new_type3_nodes_duplicated, new_type0_duplicated_swapped], dim=1),
             th.stack([new_type0_duplicated_swapped, type3_after], dim=1),
             ], dim=0)
-        
-        
-        
-        # For the graph without route nodes, used for placement
-        # type0 or type1 if no type0 -> type3 before
-        filter_type3_before = th.isin(col, type3_before)
-        src = row[filter_type3_before]
-        dest = col[filter_type3_before]
-        selection = th.zeros_like(src).bool()
-        selection[node_type[src] == 0] = True # If there is a type0 node before, we select it
-        
-        # Otherwise we have to select the type1 node
-        has_type0_before = th.zeros(adj.size(0), dtype=th.bool, device=new_type0.device)
-        has_type0_before[dest[node_type[src] == 0]] = True # Has a type0 node before
-        selection[(node_type[src] == 1) & (has_type0_before[dest] == False)] = True # If no type0 node before, then we select the type1 node
-        before = src[selection] # This gives the before node we selected
-        before_which_type3 = dest[selection] # And to which type3 node it is connected
-        
-        # But now we have only one before node for each type3 node, while there are two routes for each type3 nodes
-        # So we need to duplicate the before nodes to have one for each route
-        mapping = -th.ones(adj.size(0), dtype=th.long, device=before.device)    # Used to align the indices between type3_before and before_which_type3
-        mapping[before_which_type3] = th.arange(len(before), device=before.device)
-        before_idx = mapping[type3_before]
-        before_broadcast = before[before_idx]
-        
-        
-        # type3 after -> type0 or type2 if no type0
-        filter_type3_after = th.isin(row, type3_after)
-        src = row[filter_type3_after]
-        dest = col[filter_type3_after]
-        selection = th.zeros_like(src).bool()
-        
-        selection[node_type[dest] == 0] = True # If there is a type0 node after, we select it
-        
-        # Otherwise we have to select the type2 node
-        has_type0_after = th.zeros(adj.size(0), dtype=th.bool, device=new_type0.device)
-        has_type0_after[src[node_type[dest] == 0]] = True # Has a type0 node before
-        
-        selection[(node_type[dest] == 2) & (has_type0_after[dest] == False)] = True # If no type0 node after, then we select the type2 node
-        after = dest[selection]
-        after_which_type3 = src[selection]
-        
-        # Broadcast
-        mapping = -th.ones(adj.size(0), dtype=th.long, device=after.device)    # Used to align the indices between type3_after and after_which_type3
-        mapping[after_which_type3] = th.arange(len(after), device=after.device)
-        after_idx = mapping[type3_after]
-        after_broadcast = after[after_idx]
-        
-        
-        # Construct the routes, we have to separate routes of different lengths as tensors are of constant dimensions
-        # type0 before -> type0 -> type0 after
-        routes_two_steps_no_route_nodes = th.stack([
-            th.stack([before_broadcast, new_type0_duplicated], dim=1),
-            th.stack([new_type0_duplicated, after_broadcast], dim=1)], dim=0)
-        
-        # type0 before -> type0 middle -> other type0 middle -> type0 after
-        routes_three_steps_no_route_nodes = th.stack([
-            th.stack([before_broadcast, new_type0_duplicated], dim=1),
-            th.stack([new_type0_duplicated, new_type0_duplicated_swapped], dim=1),
-            th.stack([new_type0_duplicated_swapped, after_broadcast], dim=1),
-            ], dim=0)
             
         
-        return routes_two_steps, routes_three_steps, routes_two_steps_no_route_nodes, routes_three_steps_no_route_nodes
+        return routes_two_steps, routes_three_steps
     
 
 def block_diag_sparse(tensor_list):
@@ -682,10 +593,64 @@ def block_diag_sparse(tensor_list):
 
 
 
-def unbatch_adj(adj, batch, node_type) -> tuple:
-    size = scatter(th.ones_like(batch), batch)
-    routing_end_idx = size.cumsum(0)
-    routing_start_idx = routing_end_idx - size
-    
-    return [ adj[routing_start_idx[i] : routing_end_idx[i], :][:, routing_start_idx[i] : routing_end_idx[i] ]
-    for i in range(len(size)) ], [ node_type[routing_start_idx[i] : routing_end_idx[i]] for i in range(len(size)) ]
+def unbatch_adj(adj, batch, node_type, batch_size) -> tuple:
+    return [ adj[ batch == i, :][:, batch == i ]
+    for i in range(batch_size) ], [ node_type[batch == i] for i in range(batch_size) ]
+
+
+
+def remove_route_nodes(adj: SparseTensor, node_type: th.Tensor) -> SparseTensor:
+    row, col, _ = adj.coo()
+    device = row.device
+
+    src_type = node_type[row]
+    dst_type = node_type[col]
+
+    is_type3 = node_type == 3
+
+    N = node_type.size(0)
+
+    # Step 1: Determine which type3 nodes have type0 in or out neighbors
+    mask_in = dst_type == 3
+    in_dst = col[mask_in]
+    type0_to_type3 = src_type[mask_in] == 0
+
+    has_type0_before = th.zeros(N, dtype=th.bool, device=device)
+    has_type0_before.index_put_((in_dst[type0_to_type3],), th.ones(1, dtype=th.bool, device=device), accumulate=True)
+
+    mask_out = src_type == 3
+    out_src = row[mask_out]
+    type3_to_type0 = dst_type[mask_out] == 0
+
+    has_type0_after = th.zeros(N, dtype=th.bool, device=device)
+    has_type0_after.index_put_((out_src[type3_to_type0],), th.ones(1, dtype=th.bool, device=device), accumulate=True)
+
+    # Step 2: Build mask to keep only valid edges
+    keep = th.zeros(row.size(0), dtype=th.bool, device=device)
+
+    # Keep all type0 → type0
+    keep |= (src_type == 0) & (dst_type == 0)
+
+    # Keep type1 → type3 only if no type0 before
+    keep |= (src_type == 1) & (dst_type == 3) & (~has_type0_before[col])
+
+    # Keep type3 → type2 only if no type0 after
+    keep |= (src_type == 3) & (dst_type == 2) & (~has_type0_after[row])
+
+    # Step 3: Filter and rebuild adj
+    row_filtered = row[keep]
+    col_filtered = col[keep]
+
+    adj_filtered = SparseTensor(row=row_filtered, col=col_filtered,
+                                sparse_sizes=(N, N)).coalesce()
+
+    # Step 4: Build masks for contraction
+    not_type3 = ~is_type3
+
+    A = adj_filtered[not_type3, is_type3]
+    B = adj_filtered[is_type3, not_type3]
+
+    # Contract: A @ B
+    final = A @ B
+
+    return final

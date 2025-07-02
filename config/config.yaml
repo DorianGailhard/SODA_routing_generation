@@ -11,19 +11,19 @@ spectral:
 training:
   optimizer: reinforce
   placement: replace
-  depth_episode: 5
+  depth_episode: 8
   lr: 1e-4 
-  batch_size: 64
+  batch_size: 3
   num_steps: -1 # infinite
-  log_interval: 5
+  log_interval: 1
   save_checkpoint: True
   resume: False # if True, resume from last checkpoint, if number, resume from that step
 
 parameters: {} # To allow dynamic parameters for policy optimizer
 
 validation:
-  interval: 10_000
-  first_step: 10_000
+  interval: 1
+  first_step: 1
   
 model:
   name: ppgn
@@ -38,4 +38,4 @@ sign_net:
   num_layers: 3
 
 wandb:
-  logging: False
+  logging: True

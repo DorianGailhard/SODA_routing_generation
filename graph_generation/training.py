@@ -24,11 +24,11 @@ class Trainer:
         method,
         placement,
         policy_optimizer,
-        routings,
+        routing,
         metrics,
         cfg,
     ):
-        self.routings = routings
+        self.routing = routing
         self.metrics = metrics
         self.cfg = cfg
 
@@ -48,7 +48,7 @@ class Trainer:
         # Resume from checkpoint
         if cfg.training.resume:
             self.resume_from_checkpoint(cfg.training.resume)
-            print(f"Resuming training from step {self.model.num_timesteps}")
+            print(f"Resuming training from step {self.model.step}")
         else:
             self.run_id = None
 
@@ -77,20 +77,22 @@ class Trainer:
             checkpoint_path = checkpoint_dir / f"step_{resume}.pt"
 
         checkpoint = th.load(checkpoint_path)
-        self.trainer.model.policy.load_state_dict(checkpoint["model"])
-        self.trainer.model.policy.optimizer.load_state_dict(checkpoint["optimizer"])
+        self.model.load_state_dict(checkpoint["model"])
+        self.optimizer.load_state_dict(checkpoint["optimizer"])
         self.step = checkpoint["step"]
         self.run_id = checkpoint["run_id"]
         
     def save_checkpoint(self):
         """Save model."""
         checkpoint = {}
-        checkpoint["model"] = self.trainer.model.state_dict()
-        checkpoint["optimizer"] = self.trainer.model.policy.optimizer.state_dict()
+        checkpoint["model"] = self.model.state_dict()
+        checkpoint["optimizer"] = self.optimizer.state_dict()
         checkpoint["step"] = self.step
-        checkpoint["run_id"] = self.trainer.run_id
+        checkpoint["run_id"] = self.run_id
 
-        checkpoint_file = self.checkpoint_dir / f"step_{self.num_timesteps}.pt"
+        checkpoint_dir = self.output_dir / "checkpoints"
+        checkpoint_dir.mkdir(exist_ok=True)
+        checkpoint_file = checkpoint_dir / f"step_{self.step}.pt"
         th.save(checkpoint, checkpoint_file)
         
     def train(self):
@@ -125,7 +127,7 @@ class Trainer:
 
     def run_episode(self):
         reward_each_step, probability_each_step = self.method.run_episode(
-            routings=self.routings, model=self.model, sign_net=self.sign_net, placement=self.placement, depth_episode=self.cfg.training.depth_episode
+            routing=self.routing, model=self.model, sign_net=self.sign_net, placement=self.placement, depth_episode=self.cfg.training.depth_episode
         )
 
         returns = self.policy_optimizer(self.model, self.optimizer, reward_each_step, probability_each_step)
@@ -138,10 +140,10 @@ class Trainer:
 
     def run_test(self):
         """Compute metrics on the generated samples and save them."""
-        print(f"Running validation at {self.num_timesteps} steps.")
+        print(f"Running validation at {self.step} steps.")
 
         reward_each_step, probability_each_step, generated_samples = self.method.run_episode(
-            routings=self.routings, model=self.model, sign_net=self.sign_net, placement=self.placement, depth_episode=self.cfg.training.depth_episode, return_routing=True
+            routing=self.routing, model=self.model, sign_net=self.sign_net, placement=self.placement, depth_episode=self.cfg.training.depth_episode, return_routing=True
         )
         
         test_results = {}
@@ -150,7 +152,7 @@ class Trainer:
         test_results["samples"] = generated_samples
             
         # Compute metrics
-        for metric in self.trainer.metrics:
+        for metric in self.metrics:
             test_results[str(metric)] = metric(
                 predicted_samples=generated_samples,
             )
@@ -158,12 +160,14 @@ class Trainer:
         # Sample plots
         routing = generated_samples[0]
         test_results["example"] = draw_styled_network(routing["floorplan_size"], routing["blockages_positions"], routing["blockages_dimensions"], routing["graph"])
-
+        
         # Log results
         self.log({"test": test_results})
 
         # Save results
-        test_file = self.test_dir / f"step_{self.num_timesteps}.pkl"
+        test_dir = self.output_dir / "test"
+        test_dir.mkdir(exist_ok=True)
+        test_file = test_dir / f"step_{self.step}.pkl"
         with open(test_file, "wb") as f:
             pickle.dump(test_results, f)
         
@@ -207,9 +211,9 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
     floorplan_width, floorplan_height = floorplan_size
     aspect_ratio = floorplan_width / floorplan_height
     if aspect_ratio >= 1:
-        figsize = (12, 12 / aspect_ratio)
+        figsize = (30, 30 / aspect_ratio)
     else:
-        figsize = (12 * aspect_ratio, 12)
+        figsize = (30 * aspect_ratio, 30)
     
     # Create figure and axis
     fig, ax = plt.subplots(figsize=figsize)
@@ -347,7 +351,7 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
     # Draw node labels
     for node, (x, y) in pos.items():
         ax.text(
-            x+0.09, y-0.09, s=str(node),
+            x+0.09, y-0.09, s=graph.nodes[node]['label'],
             fontsize=8,
             fontweight='bold',
             color='black',
@@ -374,4 +378,4 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
     ax.set_ylabel('')
     
     plt.tight_layout()
-    plt.show()
+    return fig

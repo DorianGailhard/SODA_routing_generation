@@ -2,7 +2,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 import networkx as nx
-import numpy as np
 
 @dataclass
 class Metric(ABC):

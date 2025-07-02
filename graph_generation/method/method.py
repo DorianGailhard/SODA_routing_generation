@@ -12,10 +12,6 @@ class Method(ABC):
     @abstractmethod
     def run_episode(self, routings, model: Module, sign_net: Module, placement):
         pass
-    
-    @abstractmethod
-    def run_test(self, routings, model: Module, sign_net: Module, placement):
-        pass
 
     @property
     def device(self):
