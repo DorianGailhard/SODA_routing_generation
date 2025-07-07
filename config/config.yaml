@@ -1,7 +1,6 @@
 defaults:
   - _self_
   - dataset: test
-  - method: expansion
   - optimizer: reinforce
 
 spectral:
@@ -10,7 +9,7 @@ spectral:
 
 training:
   optimizer: reinforce
-  placement: replace
+  placement: predicted
   depth_episode: 8
   lr: 1e-4 
   batch_size: 3

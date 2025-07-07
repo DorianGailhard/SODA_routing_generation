@@ -10,10 +10,12 @@ class Expansion(Method):
 
     def __init__(
         self,
+        predict_placement,
         batch_size,
         spectrum_extractor,
         emb_features,
     ):
+        self.predict_placement = predict_placement
         self.batch_size = batch_size
         self.spectrum_extractor = spectrum_extractor
         self.emb_features = emb_features
@@ -26,7 +28,7 @@ class Expansion(Method):
         batch = th.repeat_interleave(th.arange(self.batch_size, device=self.device, dtype=th.int64), th.tensor(routing.init_node_type.shape[0], device=self.device))
         
         switch_expansion = th.ones(self.batch_size, dtype=th.int, device=self.device)
-        switch_pred_previous = th.zeros(self.batch_size, device=self.device)
+        switch_probs_previous = th.empty(self.batch_size, device=self.device)
         
         node_type = th.concatenate([routing.init_node_type]*self.batch_size)
 
@@ -38,15 +40,22 @@ class Expansion(Method):
         target_positions = th.concatenate([routing.target_positions]*self.batch_size, dim=0)
         
         # Init switch positions
-        switch_positions = [ placement(
-            edge_index=th.stack(adj.coo()[:2], dim=0),
-            node_type=node_type,
-            floorplan_dim=routing.floorplan_dim,
-            blockages_pos=routing.blockages_positions,
-            blockages_size=routing.blockages_dimensions,
-            init_positions=routing.init_positions,
-            target_positions=routing.target_positions,
+        if not self.predict_placement:
+            switch_positions = [ placement(
+                edge_index=th.stack(adj.coo()[:2], dim=0),
+                node_type=node_type,
+                floorplan_dim=routing.floorplan_dim,
+                blockages_pos=routing.blockages_positions,
+                blockages_size=routing.blockages_dimensions,
+                init_positions=routing.init_positions,
+                target_positions=routing.target_positions,
             ) for adj, node_type in zip(*unbatch_adj(remove_route_nodes(adj, node_type), batch[node_type != 3], node_type[node_type != 3], self.batch_size)) ]
+        else:
+            switch_positions = [
+                routing.placement_positions[th.randint(0, routing.placement_positions.shape[0], (1,))].reshape(1, 2)
+                
+                for i in range(self.batch_size)
+            ]
 
         # Store rewards and probs
         reward_each_step = []
@@ -54,12 +63,12 @@ class Expansion(Method):
         
         # Sample
         for i in range(depth_episode):
-            adj, batch, switch_expansion, switch_pred_previous, node_type, route_id, reward, prob, switch_positions = self.expand(
+            adj, batch, switch_expansion, switch_probs_previous, node_type, route_id, reward, prob, switch_positions = self.expand(
                 adj,
                 routing,
                 batch,
                 switch_expansion,
-                switch_pred_previous,
+                switch_probs_previous,
                 node_type,
                 route_id,
                 init_positions,
@@ -101,7 +110,7 @@ class Expansion(Method):
         routing,
         batch_reduced,
         switch_expansion,
-        switch_pred_previous,
+        switch_probs_previous,
         node_type_reduced,
         route_id_reduced,
         init_positions,
@@ -197,12 +206,12 @@ class Expansion(Method):
             node_emb=node_emb,
         )
         
-        switch_pred = switch_pred.float().squeeze(1)
+        switch_pred = switch_pred.float() # 0 corresponds to switch expansions, other indices to the predicted positions
         route_edge_pred = route_edge_pred.float().squeeze(1)
         
         # Choose actions for next step
         # Which switch to expand for next expansion (one per sample)
-        switch_expansion = th.ones_like(switch_pred, dtype=th.long)
+        switch_expansion = th.ones_like(switch_pred[:, 0], dtype=th.long)
     
         size = scatter(th.ones_like(batch[node_type == 0]), batch[node_type == 0])
         node_range_end = size.cumsum(0)
@@ -211,15 +220,15 @@ class Expansion(Method):
         for i in range(self.batch_size):
             new_node_idx = (
                 th.argmax(
-                    switch_pred[node_range_start[i] : node_range_end[i]]
+                    switch_pred[node_range_start[i] : node_range_end[i], 0]
                 )
                 + node_range_start[i]
             )
             switch_expansion[new_node_idx] = 2
             
         
-        switch_pred = switch_pred[switch_expansion == 2] # Extract predictions for expanded nodes (one per sample)
-                                                         # We keep probs for switches even if they are disconnected
+        switch_probs = switch_pred[switch_expansion == 2, 0] # Extract predictions for expanded nodes (one per sample)
+                                                             # We keep probs for switches even if they are disconnected
                                                          
         # Which edges to keep
         n = node_type.size(0)
@@ -322,22 +331,34 @@ class Expansion(Method):
         node_type = node_type[nodes_kept]
         batch = batch[nodes_kept]
         switch_expansion = switch_expansion[switch_kept]
+        switch_pred = switch_pred[switch_kept]
         route_id = route_id[nodes_kept]
         
         
         
         # Get reward
         # get placement
-        switch_positions = [ placement(
-                edge_index=th.stack(adj.coo()[:2], dim=0),
-                node_type=node_type,
-                floorplan_dim=routing.floorplan_dim,
-                blockages_pos=routing.blockages_positions,
-                blockages_size=routing.blockages_dimensions,
-                init_positions=routing.init_positions,
-                target_positions=routing.target_positions,
-            ) for i, (adj, node_type) in enumerate(zip(*unbatch_adj(remove_route_nodes(adj, node_type), batch[node_type != 3], node_type[node_type != 3], self.batch_size)))
-        ]
+        if not self.predict_placement:
+            switch_positions = [ placement(
+                    edge_index=th.stack(adj.coo()[:2], dim=0),
+                    node_type=node_type,
+                    floorplan_dim=routing.floorplan_dim,
+                    blockages_pos=routing.blockages_positions,
+                    blockages_size=routing.blockages_dimensions,
+                    init_positions=routing.init_positions,
+                    target_positions=routing.target_positions,
+                ) for i, (adj, node_type) in enumerate(zip(*unbatch_adj(remove_route_nodes(adj, node_type), batch[node_type != 3], node_type[node_type != 3], self.batch_size)))
+            ]
+        else:
+            switch_positions = [
+                routing.placement_positions[ th.argmax( switch_pred[batch[node_type == 0] == i, 1:] , dim=1) ] # We keep only switches belonging to sample i and ignore the switch expansion prediction
+                
+                for i in range(self.batch_size)
+            ]
+            
+            switch_positions_pred = switch_pred[batch[node_type == 0] == i, 1:].max(dim=1).values
+            
+        
         
         # Once we have the routing / placement, compute reward and probability for the chosen action
         wirelength = th.tensor(
@@ -351,10 +372,12 @@ class Expansion(Method):
         dtype=th.float, device=self.device)
 
         prob = th.stack([ th.cat(
-                [switch_pred_previous[i].view(-1),
+                [switch_probs_previous[i].view(-1),
                  
-                 route_selection_pred[route_selection_batch == i]
+                 route_selection_pred[route_selection_batch == i],
                  # Extract routes for this specific batch
+                 
+                 switch_positions_pred if self.predict_placement else None
                  
                  ]).mean() # = mean(pred_expanded_node, pred_chosen_route1, pred_chosen_route2, ...)
             
@@ -363,7 +386,7 @@ class Expansion(Method):
         
         reward = wirelength + 0.5*routelength
         
-        return adj, batch, switch_expansion, switch_pred, node_type, route_id, reward, prob, switch_positions
+        return adj, batch, switch_expansion, switch_probs, node_type, route_id, reward, prob, switch_positions
     
     
     def remove_isolated_nodes(self, adj_matrix, node_type):
@@ -561,7 +584,6 @@ class Expansion(Method):
             th.stack([new_type3_nodes_duplicated, new_type0_duplicated_swapped], dim=1),
             th.stack([new_type0_duplicated_swapped, type3_after], dim=1),
             ], dim=0)
-            
         
         return routes_two_steps, routes_three_steps
     

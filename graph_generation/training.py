@@ -14,6 +14,9 @@ from torch.optim import AdamW
 import networkx as nx
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
+from matplotlib.patches import FancyArrowPatch
+import heapq
+import numpy as np
 
 
 class Trainer:
@@ -37,7 +40,12 @@ class Trainer:
         self.model = model.to(self.device)
         
         self.method = method.to(self.device)
-        self.placement = placement.to(self.device)
+        
+        
+        self.placement = placement
+        
+        if self.placement is not None:
+            self.placement = self.placement.to(self.device)
         
         self.output_dir = Path(HydraConfig.get().runtime.output_dir)
         self.optimizer = AdamW(self.model.parameters(), cfg.training.lr)
@@ -188,7 +196,10 @@ class Trainer:
                     )
 
 
+     
             
+            
+
 def draw_styled_network(floorplan_size, blockages_positions, blockages_dimensions, graph):
     """
     Visualize EDA floorplan with blockages and network graph.
@@ -304,6 +315,9 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
             node_colors[node] = 'brown'
             node_shapes[node] = 's'
     
+    # Draw edges
+    draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, blockages_dimensions)
+    
     # Separate nodes by shape for different drawing calls
     square_nodes = [node for node in graph.nodes() if node_shapes.get(node) == 's']
     circle_nodes = [node for node in graph.nodes() if node_shapes.get(node) == 'o']
@@ -318,7 +332,7 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
             node_color=square_colors,
             node_shape='s',
             node_size=200,
-            alpha=0.8,
+            alpha=1,
             edgecolors='black'
         )
     
@@ -332,22 +346,10 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
             node_color=circle_colors,
             node_shape='o',
             node_size=200,
-            alpha=0.8,
+            alpha=1,
             edgecolors='black'
         )
-    
-    # Draw edges
-    # Draw directed edges with arrows
-    nx.draw_networkx_edges(
-        graph, pos,
-        edge_color='gray',
-        width=3,
-        alpha=1,
-        arrows=True,
-        arrowstyle='->',
-        arrowsize=15
-    )
-    
+        
     # Draw node labels
     for node, (x, y) in pos.items():
         ax.text(
@@ -379,3 +381,145 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
     
     plt.tight_layout()
     return fig
+
+
+def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, blockages_dimensions):
+    """
+    Draw Manhattan paths using a Hanan grid formed by node and blockage corners.
+    Vectorized blockage-aware path routing.
+    """
+    width, height = floorplan_size
+
+    # 1. Create x and y Hanan grid lines from node and blockage corners
+    node_coords = np.array(list(pos.values()))
+    blockages_positions = np.array(blockages_positions)
+    blockages_dimensions = np.array(blockages_dimensions)
+
+    # Node lines
+    x_lines = node_coords[:, 0].tolist()
+    y_lines = node_coords[:, 1].tolist()
+
+    # Blockage edges
+    if blockages_positions.size > 0:
+        x_lines += blockages_positions[:, 0].tolist()
+        x_lines += (blockages_positions[:, 0] + blockages_dimensions[:, 0]).tolist()
+        y_lines += blockages_positions[:, 1].tolist()
+        y_lines += (blockages_positions[:, 1] + blockages_dimensions[:, 1]).tolist()
+
+    x_lines = np.unique(x_lines)
+    y_lines = np.unique(y_lines)
+
+    # 2. Generate full Hanan point grid
+    xv, yv = np.meshgrid(x_lines, y_lines)
+    hanan_points = np.column_stack((xv.ravel(), yv.ravel()))
+
+    # 3. Vectorized blockage mask: keep only points outside all blockages
+    if blockages_positions.size > 0:
+        inside = np.zeros(len(hanan_points), dtype=bool)
+        for (bx, by), (bw, bh) in zip(blockages_positions, blockages_dimensions):
+            in_x = (bx <= hanan_points[:, 0]) & (hanan_points[:, 0] <= bx + bw)
+            in_y = (by <= hanan_points[:, 1]) & (hanan_points[:, 1] <= by + bh)
+            inside |= in_x & in_y
+        hanan_points = hanan_points[~inside]
+
+    # 4. Build graph
+    hanan_graph = nx.Graph()
+    point_dict = {(x, y): idx for idx, (x, y) in enumerate(hanan_points)}
+    for pt in point_dict:
+        hanan_graph.add_node(pt)
+
+    # 5. Build horizontal edges
+    for x in x_lines:
+        y_candidates = hanan_points[hanan_points[:, 0] == x][:, 1]
+        y_sorted = np.sort(y_candidates)
+        y_pairs = np.column_stack((y_sorted[:-1], y_sorted[1:]))
+        for y1, y2 in y_pairs:
+            p1, p2 = (x, y1), (x, y2)
+            if not _segment_blocked(p1, p2, blockages_positions, blockages_dimensions):
+                hanan_graph.add_edge(p1, p2, weight=abs(y2 - y1))
+
+    # 6. Build vertical edges
+    for y in y_lines:
+        x_candidates = hanan_points[hanan_points[:, 1] == y][:, 0]
+        x_sorted = np.sort(x_candidates)
+        x_pairs = np.column_stack((x_sorted[:-1], x_sorted[1:]))
+        for x1, x2 in x_pairs:
+            p1, p2 = (x1, y), (x2, y)
+            if not _segment_blocked(p1, p2, blockages_positions, blockages_dimensions):
+                hanan_graph.add_edge(p1, p2, weight=abs(x2 - x1))
+
+    # 7. Route each edge using A* and draw
+    hanan_array = np.array(list(point_dict.keys()))
+    for u, v in graph.edges():
+        p_start = np.array(pos[u])
+        p_end = np.array(pos[v])
+
+        # Snap to nearest Hanan points using vectorized distance
+        dists_start = np.abs(hanan_array - p_start).sum(axis=1)
+        dists_end = np.abs(hanan_array - p_end).sum(axis=1)
+
+        start_node = tuple(hanan_array[np.argmin(dists_start)])
+        end_node = tuple(hanan_array[np.argmin(dists_end)])
+
+        try:
+            path = nx.astar_path(
+                hanan_graph, start_node, end_node,
+                heuristic=lambda a, b: abs(a[0] - b[0]) + abs(a[1] - b[1])
+            )
+        except nx.NetworkXNoPath:
+            continue
+
+        # Draw line
+        xs, ys = zip(*path)
+        ax.plot(xs, ys, color='black', linewidth=2.8, solid_capstyle='round', zorder=0)
+
+        # Draw final arrow
+        if len(path) >= 2:
+            x1, y1 = path[-2]
+            x2, y2 = path[-1]
+            arrow = FancyArrowPatch(
+                (x1, y1), (x2, y2),
+                arrowstyle='->',
+                color='black',
+                linewidth=2.8,
+                mutation_scale=30,
+                zorder=1
+            )
+            ax.add_patch(arrow)
+
+
+def _segment_blocked(p1, p2, block_pos, block_dims):
+    """
+    Return True if axis-aligned segment from p1 to p2 intersects any blockage.
+    """
+    x1, y1 = p1
+    x2, y2 = p2
+
+    if block_pos.size == 0:
+        return False
+
+    x_min, x_max = min(x1, x2), max(x1, x2)
+    y_min, y_max = min(y1, y2), max(y1, y2)
+
+    bx = block_pos[:, 0]
+    by = block_pos[:, 1]
+    bw = block_dims[:, 0]
+    bh = block_dims[:, 1]
+
+    bx_min = bx
+    bx_max = bx + bw
+    by_min = by
+    by_max = by + bh
+
+    if x1 == x2:
+        # Vertical segment
+        intersects_x = (bx_min <= x1) & (x1 <= bx_max)
+        intersects_y = (by_max >= y_min) & (by_min <= y_max)
+    elif y1 == y2:
+        # Horizontal segment
+        intersects_y = (by_min <= y1) & (y1 <= by_max)
+        intersects_x = (bx_max >= x_min) & (bx_min <= x_max)
+    else:
+        return True  # not axis-aligned, invalid in Manhattan paths
+
+    return np.any(intersects_x & intersects_y)

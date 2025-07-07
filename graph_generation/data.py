@@ -18,6 +18,8 @@ class Routing:
         self.blockages_dimensions = th.stack([th.tensor(block["dim"], device=self.device) for block in routing["blockages"]], dim=0)
         
         self.floorplan_dim = routing["floorplan_dim"] # (height, width)
+        
+        self.placement_positions = self.compute_placement_positions()
 
         # Initialize Manhattan distance calculator
         self.manhattan_calculator = ManhattanDistanceCalculator(self.floorplan_dim, self.blockages_positions, self.blockages_dimensions, self.device)
@@ -142,8 +144,7 @@ class Routing:
                     u,
                     v
                 )
-            print(len(switch_in))
-            print(len(switch_out))
+                
             # Update processed routes
             key = (u, v)
             processed_routes.setdefault(key, []).append(route)
@@ -235,6 +236,43 @@ class Routing:
         
         return adj, node_type, route_id
     
+    def compute_placement_positions(self):
+        # Extract blockage boundaries
+        blockage_mins = self.blockages_positions  # [n_blockages, 2]
+        blockage_sizes = self.blockages_dimensions
+        blockage_maxs = blockage_mins + blockage_sizes
+    
+        # Collect y (row) and x (col) coordinates from blockage corners
+        y_coords = th.cat([
+            blockage_mins[:, 0], 
+            blockage_maxs[:, 0],
+            self.init_positions[:, 0],
+            self.target_positions[:, 0]
+        ]).unique()
+    
+        x_coords = th.cat([
+            blockage_mins[:, 1], 
+            blockage_maxs[:, 1],
+            self.init_positions[:, 1],
+            self.target_positions[:, 1]
+        ]).unique()
+    
+        # Build full Hanan grid
+        yy, xx = th.meshgrid(y_coords, x_coords, indexing='ij')
+        positions = th.stack([yy.flatten(), xx.flatten()], dim=1)  # [n_positions, 2]
+    
+        # Filter out points inside any blockage
+        pos = positions.unsqueeze(1)  # [n_positions, 1, 2]
+        blk_min = self.blockages_positions.unsqueeze(0)  # [1, n_blockages, 2]
+        blk_max = blk_min + self.blockages_dimensions.unsqueeze(0)  # [1, n_blockages, 2]
+    
+        inside_y = (pos[:, :, 0] >= blk_min[:, :, 0]) & (pos[:, :, 0] < blk_max[:, :, 0])
+        inside_x = (pos[:, :, 1] >= blk_min[:, :, 1]) & (pos[:, :, 1] < blk_max[:, :, 1])
+        inside_any_block = (inside_y & inside_x).any(dim=1)
+    
+        valid_positions = positions[~inside_any_block]
+        return valid_positions
+
     
     def get_wirelength(self, adj: SparseTensor, node_type: th.Tensor,
                    positions_switches: th.Tensor, routelength: bool) -> float:
@@ -592,8 +630,8 @@ class ManhattanDistanceCalculator:
     
         # -------- Region detection via vectorized strict inequalities --------
         def find_region(xs, ys):
-            x_in = (xs[:, None] >= self.region_x[None, :]) & (xs[:, None] < (self.region_x + self.region_width)[None, :])
-            y_in = (ys[:, None] >= self.region_y[None, :]) & (ys[:, None] < (self.region_y + self.region_height)[None, :])
+            x_in = (xs[:, None] >= self.region_x[None, :]) & (xs[:, None] <= (self.region_x + self.region_width)[None, :])
+            y_in = (ys[:, None] >= self.region_y[None, :]) & (ys[:, None] <= (self.region_y + self.region_height)[None, :])
             inside = x_in & y_in
             found_region = th.where(
                 inside.any(dim=1),
