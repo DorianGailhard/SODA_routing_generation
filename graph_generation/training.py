@@ -12,10 +12,11 @@ import wandb
 from torch.optim import AdamW
 
 import networkx as nx
+
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from matplotlib.patches import FancyArrowPatch
-import heapq
+
 import numpy as np
 
 
@@ -352,13 +353,20 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
         
     # Draw node labels
     for node, (x, y) in pos.items():
-        ax.text(
-            x+0.09, y-0.09, s=graph.nodes[node]['label'],
+        ax.annotate(
+            graph.nodes[node]['label'],
+            xy=(x, y),
+            xytext=(7, -7),  # Offset in screen points (x=right, y=up)
+            textcoords='offset points',
+            ha='left',
+            va='top',
             fontsize=8,
-            fontweight='bold',
-            color='black',
-            horizontalalignment='left',
-            verticalalignment='top'
+            bbox=dict(
+                facecolor='white',
+                edgecolor='black',
+                alpha=0.8,
+                boxstyle='round,pad=0.2'
+                )
         )
     
     # Draw X marks on switch nodes
@@ -417,8 +425,8 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
     if blockages_positions.size > 0:
         inside = np.zeros(len(hanan_points), dtype=bool)
         for (bx, by), (bw, bh) in zip(blockages_positions, blockages_dimensions):
-            in_x = (bx <= hanan_points[:, 0]) & (hanan_points[:, 0] <= bx + bw)
-            in_y = (by <= hanan_points[:, 1]) & (hanan_points[:, 1] <= by + bh)
+            in_x = (bx < hanan_points[:, 0]) & (hanan_points[:, 0] < bx + bw)
+            in_y = (by < hanan_points[:, 1]) & (hanan_points[:, 1] < by + bh)
             inside |= in_x & in_y
         hanan_points = hanan_points[~inside]
 
@@ -471,17 +479,18 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
 
         # Draw line
         xs, ys = zip(*path)
-        ax.plot(xs, ys, color='black', linewidth=2.8, solid_capstyle='round', zorder=0)
+        ax.plot(xs, ys, color='black', linewidth=1.5, solid_capstyle='round', zorder=0)
 
         # Draw final arrow
         if len(path) >= 2:
             x1, y1 = path[-2]
             x2, y2 = path[-1]
+            
             arrow = FancyArrowPatch(
                 (x1, y1), (x2, y2),
-                arrowstyle='->',
+                arrowstyle='-|>',
                 color='black',
-                linewidth=2.8,
+                linewidth=1,
                 mutation_scale=30,
                 zorder=1
             )
@@ -513,12 +522,12 @@ def _segment_blocked(p1, p2, block_pos, block_dims):
 
     if x1 == x2:
         # Vertical segment
-        intersects_x = (bx_min <= x1) & (x1 <= bx_max)
-        intersects_y = (by_max >= y_min) & (by_min <= y_max)
+        intersects_x = (bx_min < x1) & (x1 < bx_max)
+        intersects_y = (by_max > y_min) & (by_min < y_max)
     elif y1 == y2:
         # Horizontal segment
-        intersects_y = (by_min <= y1) & (y1 <= by_max)
-        intersects_x = (bx_max >= x_min) & (bx_min <= x_max)
+        intersects_y = (by_min < y1) & (y1 < by_max)
+        intersects_x = (bx_max > x_min) & (bx_min < x_max)
     else:
         return True  # not axis-aligned, invalid in Manhattan paths
 
