@@ -199,7 +199,9 @@ class Trainer:
 
      
             
-            
+
+
+## Visualization
 
 def draw_styled_network(floorplan_size, blockages_positions, blockages_dimensions, graph):
     """
@@ -398,45 +400,68 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
     """
     width, height = floorplan_size
 
-    # 1. Create x and y Hanan grid lines from node and blockage corners
+    # 1. Hanan grid lines from node and blockage corners
     node_coords = np.array(list(pos.values()))
     blockages_positions = np.array(blockages_positions)
     blockages_dimensions = np.array(blockages_dimensions)
-
-    # Node lines
-    x_lines = node_coords[:, 0].tolist()
-    y_lines = node_coords[:, 1].tolist()
-
-    # Blockage edges
+    
+    x_lines = node_coords[:, 0]
+    y_lines = node_coords[:, 1]
+    
     if blockages_positions.size > 0:
-        x_lines += blockages_positions[:, 0].tolist()
-        x_lines += (blockages_positions[:, 0] + blockages_dimensions[:, 0]).tolist()
-        y_lines += blockages_positions[:, 1].tolist()
-        y_lines += (blockages_positions[:, 1] + blockages_dimensions[:, 1]).tolist()
-
+        x_bl = blockages_positions[:, 0]
+        y_bl = blockages_positions[:, 1]
+        w_bl = blockages_dimensions[:, 0]
+        h_bl = blockages_dimensions[:, 1]
+        
+        x_lines = np.concatenate([x_lines, x_bl, x_bl + w_bl])
+        y_lines = np.concatenate([y_lines, y_bl, y_bl + h_bl])
+    
     x_lines = np.unique(x_lines)
     y_lines = np.unique(y_lines)
-
-    # 2. Generate full Hanan point grid
+    
+    # 2. Hanan point grid
     xv, yv = np.meshgrid(x_lines, y_lines)
     hanan_points = np.column_stack((xv.ravel(), yv.ravel()))
-
-    # 3. Vectorized blockage mask: keep only points outside all blockages
+    
+    # 3. Vectorized blockage interior check
     if blockages_positions.size > 0:
-        inside = np.zeros(len(hanan_points), dtype=bool)
-        for (bx, by), (bw, bh) in zip(blockages_positions, blockages_dimensions):
-            in_x = (bx < hanan_points[:, 0]) & (hanan_points[:, 0] < bx + bw)
-            in_y = (by < hanan_points[:, 1]) & (hanan_points[:, 1] < by + bh)
-            inside |= in_x & in_y
-        hanan_points = hanan_points[~inside]
+        hp = hanan_points[:, None, :]  # (P, 1, 2)
+        bl = blockages_positions[None, :, :]  # (1, B, 2)
+        tr = bl + blockages_dimensions[None, :, :]  # (1, B, 2)
+    
+        in_x = (hp[:, :, 0] > bl[:, :, 0]) & (hp[:, :, 0] < tr[:, :, 0])
+        in_y = (hp[:, :, 1] > bl[:, :, 1]) & (hp[:, :, 1] < tr[:, :, 1])
+        inside_any = np.any(in_x & in_y, axis=1)  # shape: (P,)
+    
+        # 4. Detect shared edges vectorized
+        # Along x-axis
+        x_start = x_bl[:, None]  # shape (B, 1)
+        x_end = (x_bl + w_bl)[:, None]  # shape (B, 1)
+        x_shared = np.isclose(x_end, x_start.T)  # shape (B, B)
+        x_shared_coords = np.unique(x_end[x_shared.any(axis=1)])  # shape (B,) → select x_end[i] if any match
+        
+        # Along y-axis
+        y_start = y_bl[:, None]
+        y_end = (y_bl + h_bl)[:, None]
+        y_shared = np.isclose(y_end, y_start.T)
+        y_shared_coords = np.unique(y_end[y_shared.any(axis=1)])
+    
+        # 5. Disallow points on shared edges
+        shared_mask_x = np.isin(hanan_points[:, 0], x_shared_coords)
+        shared_mask_y = np.isin(hanan_points[:, 1], y_shared_coords)
+        shared_mask = shared_mask_x | shared_mask_y
+    
+        allowed = ~inside_any & ~shared_mask
+        hanan_points = hanan_points[allowed]
 
-    # 4. Build graph
+    # 6. Build graph
     hanan_graph = nx.Graph()
     point_dict = {(x, y): idx for idx, (x, y) in enumerate(hanan_points)}
     for pt in point_dict:
         hanan_graph.add_node(pt)
 
-    # 5. Build horizontal edges
+    # 7. Build horizontal edges
     for x in x_lines:
         y_candidates = hanan_points[hanan_points[:, 0] == x][:, 1]
         y_sorted = np.sort(y_candidates)
@@ -446,7 +471,7 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
             if not _segment_blocked(p1, p2, blockages_positions, blockages_dimensions):
                 hanan_graph.add_edge(p1, p2, weight=abs(y2 - y1))
 
-    # 6. Build vertical edges
+    # 8. Build vertical edges
     for y in y_lines:
         x_candidates = hanan_points[hanan_points[:, 1] == y][:, 0]
         x_sorted = np.sort(x_candidates)
@@ -456,7 +481,7 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
             if not _segment_blocked(p1, p2, blockages_positions, blockages_dimensions):
                 hanan_graph.add_edge(p1, p2, weight=abs(x2 - x1))
 
-    # 7. Route each edge using A* and draw
+    # 9. Route each edge using A* and draw
     hanan_array = np.array(list(point_dict.keys()))
     for u, v in graph.edges():
         p_start = np.array(pos[u])
