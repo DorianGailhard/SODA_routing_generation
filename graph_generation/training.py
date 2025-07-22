@@ -20,17 +20,21 @@ from matplotlib.patches import FancyArrowPatch
 import numpy as np
 
 
+from .replay_buffer import ReplayBuffer
+
+
 class Trainer:
     def __init__(
         self,
         sign_net,
-        model,
+        actor_model,
+        critic_model,
         method,
         placement,
         policy_optimizer,
         routing,
         metrics,
-        cfg,
+        cfg
     ):
         self.routing = routing
         self.metrics = metrics
@@ -38,7 +42,12 @@ class Trainer:
 
         self.device = "cuda" if th.cuda.is_available() else "cpu"
         self.sign_net = sign_net.to(self.device) if sign_net is not None else None
-        self.model = model.to(self.device)
+        self.actor_model = actor_model.to(self.device)
+        
+        if self.cfg.optimizer.compute_value_function:
+            self.critic_model = critic_model.to(self.device)
+        else:
+            self.critic_model = None
         
         self.method = method.to(self.device)
         
@@ -49,15 +58,23 @@ class Trainer:
             self.placement = self.placement.to(self.device)
         
         self.output_dir = Path(HydraConfig.get().runtime.output_dir)
-        self.optimizer = AdamW(self.model.parameters(), cfg.training.lr)
+        
+        
+        params = list(self.actor_model.parameters())
+        if self.cfg.optimizer.compute_value_function:
+            params += list(self.critic_model.parameters())
+            
+        self.optimizer = AdamW(params, cfg.training.lr)
         self.policy_optimizer = policy_optimizer
+        
+        self.replay_buffer = ReplayBuffer(cfg.training.batch_size)
         
         self.step = 0
         
         # Resume from checkpoint
         if cfg.training.resume:
             self.resume_from_checkpoint(cfg.training.resume)
-            print(f"Resuming training from step {self.model.step}")
+            print(f"Resuming training from step {self.actor_model.step}")
         else:
             self.run_id = None
 
@@ -69,7 +86,7 @@ class Trainer:
                 name=cfg.name,
             )
             
-        num_parameters = sum(p.numel() for p in model.parameters())
+        num_parameters = sum(p.numel() for p in actor_model.parameters())
         print(f"Total number of model parameters: {num_parameters / 1e6} Million")
         
     def resume_from_checkpoint(self, resume):
@@ -86,15 +103,20 @@ class Trainer:
             checkpoint_path = checkpoint_dir / f"step_{resume}.pt"
 
         checkpoint = th.load(checkpoint_path)
-        self.model.load_state_dict(checkpoint["model"])
+        self.actor_model.load_state_dict(checkpoint["actor_model"])
+        
+        if self.critic_model is not None:
+            self.critic_model.load_state_dict(checkpoint["critic_model"])
+            
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         self.step = checkpoint["step"]
         self.run_id = checkpoint["run_id"]
         
     def save_checkpoint(self):
-        """Save model."""
+        """Save actor_model."""
         checkpoint = {}
-        checkpoint["model"] = self.model.state_dict()
+        checkpoint["actor_model"] = self.actor_model.state_dict()
+        checkpoint["critic_model"] = self.critic_model.state_dict() if self.critic_model is not None else None
         checkpoint["optimizer"] = self.optimizer.state_dict()
         checkpoint["step"] = self.step
         checkpoint["run_id"] = self.run_id
@@ -106,22 +128,34 @@ class Trainer:
         
     def train(self):
         print(f"Training model on {self.device}")
-        self.model.train()
+        self.actor_model.train()
+        
+        if self.critic_model is not None:
+            self.critic_model.train()
 
         last_step = False
         while not last_step:
+            # Contains all the keys to log
+            log_outputs = {}
+            
+            # Collect transitions every `collect_interval` steps
+            if self.step % self.cfg.replay_buffer.collect_interval == 0:
+                start_collecting_time = time()
+                self.replay_buffer.clear()
+                self.collect_trajectory_to_buffer()  
+                
+                log_outputs["collecting_time"] = time() - start_collecting_time
+            
             self.step += 1
             last_step = self.step == self.cfg.training.num_steps
 
-            step_start_time = time()
-            log_outputs = {}
-            
-            log_outputs = self.run_episode()
+            start_update_time = time()
+            log_outputs |= self.run_step()
             
             if self.cfg.training.log_interval > 0 and (
                 self.step % self.cfg.training.log_interval == 0 or last_step
             ):
-                log_outputs["step_time"] = time() - step_start_time
+                log_outputs["update_time"] = time() - start_update_time
                 self.log({"training": log_outputs})
 
             if self.cfg.validation.interval > 0 and (
@@ -134,12 +168,53 @@ class Trainer:
                 if self.cfg.training.save_checkpoint:
                     self.save_checkpoint()
 
-    def run_episode(self):
-        reward_each_step, probability_each_step = self.method.run_episode(
-            routing=self.routing, model=self.model, sign_net=self.sign_net, placement=self.placement, depth_episode=self.cfg.training.depth_episode
+    def collect_trajectory_to_buffer(self):
+        ( adj_each_step,
+          node_type_each_step,
+          routes_two_steps_each_step,
+          routes_three_steps_each_step,
+          spectral_features_each_step,
+          switch_positions_each_step,
+          switch_expansion_true_each_step,
+          chosen_routes_each_step,
+          chosen_placement_true_each_step,
+          reward_each_step,
+          log_prob_each_step,
+          value_each_step
+        ) = self.method.collect_trajectory(
+            routing=self.routing,
+            actor_model=self.actor_model,
+            critic_model=self.critic_model,
+            sign_net=self.sign_net,
+            placement=self.placement,
+            depth_episode=self.cfg.training.depth_episode
         )
+            
+        self.replay_buffer.push(
+                 adj_each_step,
+                 node_type_each_step,
+                 routes_two_steps_each_step,
+                 routes_three_steps_each_step,
+                 spectral_features_each_step,
+                 switch_positions_each_step,
+                 switch_expansion_true_each_step,
+                 chosen_routes_each_step,
+                 chosen_placement_true_each_step,
+                 reward_each_step,
+                 log_prob_each_step,
+                 value_each_step
+            )
 
-        returns = self.policy_optimizer(self.model, self.optimizer, reward_each_step, probability_each_step)
+    def run_step(self):
+        batch, old_log_probs, advantages, returns = self.replay_buffer.sample()
+        new_log_probs, new_values = self.method.evaluate_sample(self.routing, batch, self.actor_model, self.critic_model, self.sign_net)
+        
+        kwargs = {"old_log_probs": old_log_probs,
+                  "values": new_values,
+                  "advantages": advantages
+                 }
+
+        returns = self.policy_optimizer(self.optimizer, returns, new_log_probs, **kwargs)
         
         # Will be logged
         log_outputs = {}
@@ -150,10 +225,28 @@ class Trainer:
     def run_test(self):
         """Compute metrics on the generated samples and save them."""
         print(f"Running validation at {self.step} steps.")
-
-        reward_each_step, probability_each_step, generated_samples = self.method.run_episode(
-            routing=self.routing, model=self.model, sign_net=self.sign_net, placement=self.placement, depth_episode=self.cfg.training.depth_episode, return_routing=True
+        
+        
+        self.actor_model.eval()
+        
+        if self.critic_model is not None:
+            self.critic_model.eval()
+        
+        generated_samples = self.method.collect_trajectory(
+            routing=self.routing,
+            actor_model=self.actor_model,
+            critic_model=self.critic_model,
+            sign_net=self.sign_net,
+            placement=self.placement,
+            depth_episode=self.cfg.training.depth_episode,
+            test=True
         )
+        
+        self.actor_model.train()
+        
+        if self.critic_model is not None:
+            self.critic_model.train()
+            
         
         test_results = {}
 

@@ -1,0 +1,7 @@
+name: PPO
+compute_value_function: True
+
+parameters:
+  gamma: 0.99
+  clip_epsilon: 0.2
+  value_coef: 0.5

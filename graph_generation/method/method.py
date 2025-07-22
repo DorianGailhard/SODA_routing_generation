@@ -10,7 +10,11 @@ class Method(ABC):
         pass
 
     @abstractmethod
-    def run_episode(self, routings, model: Module, sign_net: Module, placement):
+    def evaluate_sample(self, routing, batch, actor_model: Module, critic_model: Module, sign_net: Module):
+        pass
+    
+    @abstractmethod
+    def collect_trajectory(self, routing, actor_model: Module, critic_model: Module, sign_net: Module, placement, depth_episode, test=False):
         pass
 
     @property

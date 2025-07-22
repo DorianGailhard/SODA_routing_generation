@@ -91,13 +91,15 @@ class Routing:
         # Create nodes
         type_for_label = {0: "switch", 1: "init", 2: "target"}
         
+
+        
         node_indices = th.where(node_type != 3)[0]
         node_attrs = {
             i.item(): {
                 'T': node_type[i].item(),
                 'x': positions[i][0].item(),
                 'y': positions[i][1].item(),
-                'label': type_for_label[node_type[i].item()] + str(i.item())
+                'label': type_for_label[node_type[i].item()] + str((node_type[:i] == node_type[i]).sum().item())
             } for i in node_indices
         }
         
@@ -144,7 +146,7 @@ class Routing:
                     u,
                     v
                 )
-                
+            
             # Update processed routes
             key = (u, v)
             processed_routes.setdefault(key, []).append(route)

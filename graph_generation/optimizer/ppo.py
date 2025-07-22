@@ -1,0 +1,55 @@
+import torch
+import torch.nn.functional as F
+
+from .optimizer import Optimizer
+
+class PPO(Optimizer):
+    def __init__(self, gamma=0.99, clip_epsilon=0.2, value_coef=0.5):
+        """
+        Initialize the PPO agent.
+
+        Args:
+        - gamma (float): Discount factor for future rewards.
+        - clip_epsilon (float): Clipping epsilon for PPO updates.
+        - value_coef (float): Coefficient for the value loss.
+        - entropy_coef (float): Coefficient for the entropy bonus.
+        """
+        self.gamma = gamma
+        self.clip_epsilon = clip_epsilon
+        self.value_coef = value_coef
+
+    def __call__(self, optimizer, returns, log_probs, **kwargs):
+        """
+        Perform the PPO policy update.
+
+        Args:
+        - optimizer (torch.optim.Optimizer): The optimizer.
+        - returns (torch.Tensor): Returns from the old policy. Shape: [batch_size]
+        - log_probs (torch.Tensor): Action log-probabilities from the current policy.
+        - kwargs: Extra PPO-specific arguments:
+            - old_log_probs (torch.Tensor): Log probs of actions taken (from old policy).
+            - values (torch.Tensor): Value predictions from current policy.
+        """
+        old_log_probs = kwargs["old_log_probs"]                   # shape: [batch_size]
+        values = kwargs["values"]                                 # shape: [batch_size]
+        advantages = kwargs["advantages"]                         # shape: [batch_size]
+        
+        # Ratio of new to old policy probabilities
+        ratios = torch.exp(log_probs - old_log_probs)
+        
+        # Clipped surrogate objective
+        surr1 = ratios * advantages
+        surr2 = torch.clamp(ratios, 1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon) * advantages
+        
+        # Losses
+        policy_loss = -torch.mean(torch.min(surr1, surr2))
+        value_loss = F.mse_loss(values, returns)
+        
+        total_loss = policy_loss + self.value_coef * value_loss
+        
+        # Optimization
+        optimizer.zero_grad()
+        total_loss.backward()
+        optimizer.step()
+
+        return returns

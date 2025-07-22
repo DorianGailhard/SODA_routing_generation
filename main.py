@@ -1,6 +1,5 @@
 import pickle
 import random
-from collections import defaultdict
 from pathlib import Path
 
 import hydra
@@ -36,7 +35,7 @@ def main(cfg: DictConfig):
         placement = gg.placement.RePlAce()
         placement_predicted_dim = 0
     elif cfg.training.placement == "predicted":
-        placement=None
+        placement = None
         placement_predicted_dim = routing.placement_positions.size(0)
     else:
         raise ValueError(f"Unknown placement name: {cfg.training.placement}")
@@ -56,47 +55,67 @@ def main(cfg: DictConfig):
         sign_net = gg.model.SignNet(
             num_eigenvectors=cfg.spectral.num_features,
             hidden_features=cfg.sign_net.hidden_features,
-            out_features=cfg.model.emb_features,
+            out_features=cfg.actor_model.emb_features,
             num_layers=cfg.sign_net.num_layers,
         )
     else:
         sign_net = None
 
-    if cfg.model.name == "ppgn":
-        model = gg.model.SparsePPGN(
+    if cfg.actor_model.name == "ppgn":
+        actor_model = gg.model.SparsePPGN(
             init_in_features=2,
             target_in_features=2,
             switch_in_features=2,
             switch_out_features=1 + placement_predicted_dim,
             edge_out_features=1,
-            emb_features=cfg.model.emb_features,
-            hidden_features=cfg.model.hidden_features,
-            ppgn_features=cfg.model.ppgn_features,
-            num_layers=cfg.model.num_layers,
-            dropout=cfg.model.dropout
+            emb_features=cfg.actor_model.emb_features,
+            hidden_features=cfg.actor_model.hidden_features,
+            ppgn_features=cfg.actor_model.ppgn_features,
+            num_layers=cfg.actor_model.num_layers,
+            dropout=cfg.actor_model.dropout
         )
     else:
-        raise ValueError(f"Unknown model name: {cfg.model.name}")
+        raise ValueError(f"Unknown model name: {cfg.actor_model.name}")
+    
+    
+    if cfg.optimizer.compute_value_function:
+        if cfg.critic_model.name == "basic":
+            critic_model = gg.model.BasicCritic(
+                node_emb_dim=cfg.critic_model.emb_features,
+                hidden_dim=cfg.critic_model.emb_features,
+            )
+        else:
+            raise ValueError(f"Unknown model name: {cfg.actor_model.name}")
+    else:
+        critic_model = None
+        
 
     # Method
     method = gg.method.Expansion(
         predict_placement=(cfg.training.placement == "predicted"),
         batch_size=cfg.training.batch_size,
         spectrum_extractor=spectrum_extractor,
-        emb_features=cfg.model.emb_features,
+        emb_features=cfg.actor_model.emb_features,
     )
     
     # Policy update
-    if cfg.training.optimizer == "reinforce":
-        policy_optimizer = gg.policy.Reinforce(gamma=cfg.optimizer.parameters.gamma)
+    if cfg.optimizer.name == "REINFORCE":
+        policy_optimizer = gg.optimizer.Reinforce(gamma=cfg.optimizer.parameters.gamma)
+    elif cfg.optimizer.name == "PPO":
+        policy_optimizer = gg.optimizer.PPO(
+            gamma=cfg.optimizer.parameters.gamma,
+            clip_epsilon=cfg.optimizer.parameters.clip_epsilon,
+            value_coef=cfg.optimizer.parameters.value_coef
+        )
     else:
-        raise ValueError(f"Unknown policy optimizer name: {cfg.training.policy_optimizer}")
+        raise ValueError(f"Unknown policy optimizer name: {cfg.optimizer.name}")
 
     # Trainer
     th.set_float32_matmul_precision("high")
     trainer = gg.training.Trainer(
         sign_net=sign_net,
-        model=model,
+        actor_model=actor_model,
+        critic_model=critic_model,
         method=method,
         placement=placement,
         policy_optimizer=policy_optimizer,

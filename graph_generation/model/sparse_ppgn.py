@@ -61,7 +61,6 @@ class SparsePPGN(Module):
         init_positions,
         target_positions,
         switch_positions,
-        model,
         node_emb,
     ):
         # Embedding
