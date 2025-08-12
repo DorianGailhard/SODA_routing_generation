@@ -4,6 +4,8 @@ from torch.nn import Module
 from torch_scatter import scatter
 from torch_sparse import SparseTensor
 
+from torch_geometric.utils import softmax
+
 from .method import Method
 
 class Expansion(Method):
@@ -71,11 +73,9 @@ class Expansion(Method):
         
         ##########################################################################################
         # First : switch expansion
-        
         switch_pred = switch_pred.float() # 0 corresponds to switch expansions, other indices to the predicted positions
-        switch_pred[:, 0] = F.softmax(switch_pred[:, 0], dim=0) # Normalize probs for switch expansion
+        switch_pred[:, 0] = softmax(switch_pred[:, 0], batch.batch[batch.node_type == 0]) # Normalize probs for switch expansion
         switch_probs = switch_pred[batch.switch_expansion_true == 2, 0] # Extract switch prob for the switch that was expanded
-        
         
         ##########################################################################################
         # Second : route selection
@@ -137,9 +137,8 @@ class Expansion(Method):
             
         ##########################################################################################
         # Third : placement
-        switch_pred[:, 1:] = F.softmax(switch_pred[:, 1:], dim=1) # Normalize probs for placement
-        
         if self.predict_placement:
+            switch_pred[:, 1:] = F.softmax(switch_pred[:, 1:], dim=1) # Normalize probs for placement
             switch_positions_probs = switch_pred[th.arange(switch_pred.size(0), dtype=th.long, device=switch_pred.device), batch.chosen_placement_true]
 
         prob = th.stack([ th.cat(
@@ -292,7 +291,7 @@ class Expansion(Method):
                 
                 generated_samples.append(sample)
             
-            return generated_samples
+            return generated_samples, reward_each_step[-1]
         else:
             return ( adj_each_step,
                      node_type_each_step,
@@ -390,9 +389,9 @@ class Expansion(Method):
             ).squeeze(1)
         else:
             value = None
-        
+            
         switch_pred = switch_pred.float() # 0 corresponds to switch expansions, other indices to the predicted positions
-        switch_pred[:, 0] = F.softmax(switch_pred[:, 0], dim=0) # Normalize probs for switch expansion
+        switch_pred[:, 0] = softmax(switch_pred[:, 0], batch[node_type == 0]) # Normalize probs for switch expansion
         switch_pred[:, 1:] = F.softmax(switch_pred[:, 1:], dim=1) # Normalize probs for placement
         
         route_edge_pred = route_edge_pred.float().squeeze(1)
@@ -493,7 +492,7 @@ class Expansion(Method):
             edge_attr = th.ones(th.sum(edge_selection == 1), device=edge_selection.device)
         )
         
-        # get placement (if the model predicts it), here we need to also predict for isolated nodes
+        # get placement (only if the model predicts it, here we need to also predict for isolated nodes)
         if self.predict_placement:
             if test:
                 # Greedy selection per switch
@@ -523,7 +522,7 @@ class Expansion(Method):
         
         
         # Get reward
-        # get placement (if it is done using an algorithm), here we can ignore isolated nodes
+        # get placement (only if it is done using an algorithm, here we ignore isolated nodes)
         if not self.predict_placement:
             switch_positions = [ placement(
                     edge_index=th.stack(adj.coo()[:2], dim=0),

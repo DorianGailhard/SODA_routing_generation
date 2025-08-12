@@ -14,15 +14,15 @@ training:
   placement: predicted
   depth_episode: 8
   lr: 1e-4 
-  batch_size: 3
+  batch_size: 32
   num_steps: -1 # infinite
-  log_interval: 1
+  log_interval: 10
   save_checkpoint: True
   resume: False # if True, resume from last checkpoint, if number, resume from that step
 
 validation:
-  interval: 1
-  first_step: 1
+  interval: 500
+  first_step: 500
   
 actor_model:
   name: ppgn

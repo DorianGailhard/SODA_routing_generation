@@ -232,7 +232,7 @@ class Trainer:
         if self.critic_model is not None:
             self.critic_model.eval()
         
-        generated_samples = self.method.collect_trajectory(
+        generated_samples, rewards = self.method.collect_trajectory(
             routing=self.routing,
             actor_model=self.actor_model,
             critic_model=self.critic_model,
@@ -262,6 +262,7 @@ class Trainer:
         # Sample plots
         routing = generated_samples[0]
         test_results["example"] = draw_styled_network(routing["floorplan_size"], routing["blockages_positions"], routing["blockages_dimensions"], routing["graph"])
+        test_results["return_for_example"] = rewards[0].item()
         
         # Log results
         self.log({"test": test_results})
