@@ -29,7 +29,7 @@ class Trainer:
         sign_net,
         actor_model,
         critic_model,
-        method,
+        handler,
         placement,
         policy_optimizer,
         routing,
@@ -49,7 +49,7 @@ class Trainer:
         else:
             self.critic_model = None
         
-        self.method = method.to(self.device)
+        self.handler = handler.to(self.device)
         
         
         self.placement = placement
@@ -145,12 +145,13 @@ class Trainer:
                 self.collect_trajectory_to_buffer()  
                 
                 log_outputs["collecting_time"] = time() - start_collecting_time
+                self.log({"training": log_outputs})
             
             self.step += 1
             last_step = self.step == self.cfg.training.num_steps
 
             start_update_time = time()
-            log_outputs |= self.run_step()
+            log_outputs = self.run_step()
             
             if self.cfg.training.log_interval > 0 and (
                 self.step % self.cfg.training.log_interval == 0 or last_step
@@ -181,7 +182,7 @@ class Trainer:
           reward_each_step,
           log_prob_each_step,
           value_each_step
-        ) = self.method.collect_trajectory(
+        ) = self.handler.collect_trajectory(
             routing=self.routing,
             actor_model=self.actor_model,
             critic_model=self.critic_model,
@@ -207,7 +208,7 @@ class Trainer:
 
     def run_step(self):
         batch, old_log_probs, advantages, returns = self.replay_buffer.sample()
-        new_log_probs, new_values = self.method.evaluate_sample(self.routing, batch, self.actor_model, self.critic_model, self.sign_net)
+        new_log_probs, new_values = self.handler.evaluate_sample(self.routing, batch, self.actor_model, self.critic_model, self.sign_net)
         
         kwargs = {"old_log_probs": old_log_probs,
                   "values": new_values,
@@ -232,7 +233,7 @@ class Trainer:
         if self.critic_model is not None:
             self.critic_model.eval()
         
-        generated_samples, rewards = self.method.collect_trajectory(
+        generated_samples, rewards = self.handler.collect_trajectory(
             routing=self.routing,
             actor_model=self.actor_model,
             critic_model=self.critic_model,
@@ -262,7 +263,7 @@ class Trainer:
         # Sample plots
         routing = generated_samples[0]
         test_results["example"] = draw_styled_network(routing["floorplan_size"], routing["blockages_positions"], routing["blockages_dimensions"], routing["graph"])
-        test_results["return_for_example"] = rewards[0].item()
+        test_results["reward_for_example"] = rewards[0].item()
         
         # Log results
         self.log({"test": test_results})

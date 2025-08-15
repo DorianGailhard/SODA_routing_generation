@@ -90,8 +90,8 @@ def main(cfg: DictConfig):
         critic_model = None
         
 
-    # Method
-    method = gg.method.Expansion(
+    # Object that will handle everything regarding the hierarchical pipeline
+    handler = gg.Handler(
         predict_placement=(cfg.training.placement == "predicted"),
         batch_size=cfg.training.batch_size,
         spectrum_extractor=spectrum_extractor,
@@ -116,7 +116,7 @@ def main(cfg: DictConfig):
         sign_net=sign_net,
         actor_model=actor_model,
         critic_model=critic_model,
-        method=method,
+        handler=handler,
         placement=placement,
         policy_optimizer=policy_optimizer,
         routing=routing,
