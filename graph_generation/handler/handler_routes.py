@@ -46,7 +46,7 @@ def get_routes_to_predict(
     # Duplicate twice new type3 nodes, one for the route with child1 -> child2, the other for child2 -> child1
     new_type3_nodes_duplicated =  th.repeat_interleave(new_type3_nodes, 2)
     
-    # Align indices, middle and after are already aligned by construction, but before is not
+    # Align indices, using before indices as a basis
     route_id_before = route_id[type3_before]
     route_id_after = route_id[type3_after]
     route_id_middle = route_id[new_type3_nodes_duplicated]

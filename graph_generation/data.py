@@ -154,7 +154,7 @@ class Routing:
         # Add edges
         for (u, v), routes in processed_routes.items():
             routing.add_edge(u, v, attrs={"routes": routes})
-        
+            
         return routing
     
     
@@ -277,49 +277,61 @@ class Routing:
 
     
     def get_wirelength(self, adj: SparseTensor, node_type: th.Tensor,
-                   positions_switches: th.Tensor, routelength: bool) -> float:
+                   positions_switches: th.Tensor, batch: th.Tensor) :
         """
         Vectorized total wirelength computation using batched Manhattan distances.
+        Return both wirelength and routelength.
         """
-    
-        # Gather all node positions
-        positions = th.zeros((node_type.size(0), 2), device=self.device)
-        positions[node_type == 0] = positions_switches  # switches
-        positions[node_type == 1] = self.init_positions  # initiators
-        positions[node_type == 2] = self.target_positions  # targets
-    
-        total_wirelength = 0.0
-    
-        def accumulate_distances(rows: th.Tensor, cols: th.Tensor, weights: th.Tensor) -> float:
-            if rows.numel() == 0:
-                return 0.0
-            p1 = positions[rows]
-            p2 = positions[cols]
+        def accumulate_distances(p1: th.Tensor, p2: th.Tensor, weights: th.Tensor, batch: th.Tensor, batch_size: int):
+            if p1.numel() == 0 or p1.numel() != p2.numel():
+                return 0.0, 0.0
+        
             dists = self.manhattan_calculator.calculate_distances(p1, p2)
-            return (dists * weights.float()).sum().item() if routelength else dists.sum().item()
-    
+        
+            # Pad result to ensure same size as batch
+            wirelength = th.zeros(batch_size, device=batch.device, dtype=th.float)
+            routelength = th.zeros(batch_size, device=batch.device, dtype=th.float)
+            wirelength.scatter_add_(0, batch, dists)
+            routelength.scatter_add_(0, batch, dists * weights.float())
+        
+            return wirelength, routelength
+        
+        total_wirelength = th.zeros(batch.max().item() + 1, device=batch.device, dtype=th.float)
+        total_routelength = th.zeros(batch.max().item() + 1, device=batch.device, dtype=th.float)
+        
         row, col, _ = adj.coo()
         type0 = node_type == 0  # switch
         type1 = node_type == 1  # initiator
         type2 = node_type == 2  # target
         type3 = node_type == 3  # route
-    
+        
+        n_init = self.init_positions.size(0)
+        n_target = self.target_positions.size(0)
+        
+        batch_size = batch.max() + 1
+        batch_switch = batch[node_type == 0]
+        
         # --------- 1. Switch ↔ Switch through route ----------
-        if positions.shape[0] > 1:
-            adj_switch = adj[type0, type3] @ adj[type3, type0]
-            row_s2s, col_s2s, n_s2s = adj_switch.coo()
-            total_wirelength += accumulate_distances(row_s2s, col_s2s, n_s2s)
+        adj_switch = adj[type0, type3] @ adj[type3, type0]
+        row_s2s, col_s2s, n_s2s = adj_switch.coo()
+        
+        wirelength, routelength = accumulate_distances(positions_switches[row_s2s], positions_switches[col_s2s], n_s2s, batch_switch[row_s2s], batch_size)
+        total_wirelength += wirelength
+        total_routelength += routelength
     
         # --------- 2. Initiator → Route → Switch (no switch before route) ----------
         route_with_switch_before = th.zeros_like(type3)
         route_with_switch_before.index_put_((col,), (type0[row] & type3[col]), accumulate=True)
         valid_route_nodes = type3 & ~route_with_switch_before
-    
+        
         adj_init_to_route = adj[type1, valid_route_nodes]
         adj_route_to_switch = adj[valid_route_nodes, type0]
         adj_combined = adj_init_to_route @ adj_route_to_switch
-        row_ir, col_ir, weight_ir = adj_combined.coo()
-        total_wirelength += accumulate_distances(row_ir, col_ir, weight_ir)
+        row_ir, col_ir, n_ir = adj_combined.coo()
+        
+        wirelength, routelength = accumulate_distances(self.init_positions[row_ir % n_init], positions_switches[col_ir], n_ir, batch_switch[col_ir], batch_size)
+        total_wirelength += wirelength
+        total_routelength += routelength
     
         # --------- 3. Switch → Route → Target (no switch after route) ----------
         route_with_switch_after = th.zeros_like(type3)
@@ -329,11 +341,13 @@ class Routing:
         adj_switch_to_route = adj[type0, valid_route_nodes]
         adj_route_to_target = adj[valid_route_nodes, type2]
         adj_combined = adj_switch_to_route @ adj_route_to_target
-        row_rt, col_rt, weight_rt = adj_combined.coo()
-        total_wirelength += accumulate_distances(row_rt, col_rt, weight_rt)
-    
-        return total_wirelength
-
+        row_rt, col_rt, n_rt = adj_combined.coo()
+        
+        wirelength, routelength = accumulate_distances(positions_switches[row_rt], self.target_positions[col_rt % n_target], n_rt, batch_switch[row_rt], batch_size)
+        total_wirelength += wirelength
+        total_routelength += routelength
+        
+        return total_wirelength, total_routelength
 
 
 

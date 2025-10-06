@@ -4,7 +4,7 @@ import torch.nn.functional as F
 from .optimizer import Optimizer
 
 class PPO(Optimizer):
-    def __init__(self, gamma=0.99, clip_epsilon=0.2, value_coef=0.5):
+    def __init__(self, gamma=0.99, clip_epsilon=0.2, value_coef=0.5, entropy_coef=0.002):
         """
         Initialize the PPO agent.
 
@@ -17,6 +17,7 @@ class PPO(Optimizer):
         self.gamma = gamma
         self.clip_epsilon = clip_epsilon
         self.value_coef = value_coef
+        self.entropy_coef = entropy_coef
 
     def __call__(self, optimizer, returns, log_probs, **kwargs):
         """
@@ -29,10 +30,12 @@ class PPO(Optimizer):
         - kwargs: Extra PPO-specific arguments:
             - old_log_probs (torch.Tensor): Log probs of actions taken (from old policy).
             - values (torch.Tensor): Value predictions from current policy.
+            - entropy (torch.Tensor): Entropy from current policy.
         """
         old_log_probs = kwargs["old_log_probs"]                   # shape: [batch_size]
         values = kwargs["values"]                                 # shape: [batch_size]
         advantages = kwargs["advantages"]                         # shape: [batch_size]
+        entropy = kwargs["entropy"]                               # shape: [batch_size]
         
         # Ratio of new to old policy probabilities
         ratios = torch.exp(log_probs - old_log_probs)
@@ -44,8 +47,9 @@ class PPO(Optimizer):
         # Losses
         policy_loss = -torch.mean(torch.min(surr1, surr2))
         value_loss = F.mse_loss(values, returns)
+        entropy_loss = entropy.mean()
         
-        total_loss = policy_loss + self.value_coef * value_loss
+        total_loss = policy_loss + self.value_coef * value_loss - self.entropy_coef * entropy_loss
         
         # Optimization
         optimizer.zero_grad()

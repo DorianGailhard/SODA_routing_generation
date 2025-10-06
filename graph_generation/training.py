@@ -74,7 +74,7 @@ class Trainer:
         # Resume from checkpoint
         if cfg.training.resume:
             self.resume_from_checkpoint(cfg.training.resume)
-            print(f"Resuming training from step {self.actor_model.step}")
+            print(f"Resuming training from step {self.step}")
         else:
             self.run_id = None
 
@@ -132,33 +132,39 @@ class Trainer:
         
         if self.critic_model is not None:
             self.critic_model.train()
+        
+        # Collect a first batch of trajectories
+        start_collecting_time = time()
+        self.replay_buffer.clear()
+        self.collect_trajectory_to_buffer()
+        self.log({"training" : {"collecting_time": time() - start_collecting_time}})
 
+        # Train
         last_step = False
         while not last_step:
-            # Contains all the keys to log
-            log_outputs = {}
+            self.step += 1
+            last_step = self.step >= self.cfg.training.num_steps
             
             # Collect transitions every `collect_interval` steps
             if self.step % self.cfg.replay_buffer.collect_interval == 0:
                 start_collecting_time = time()
                 self.replay_buffer.clear()
-                self.collect_trajectory_to_buffer()  
+                self.collect_trajectory_to_buffer()
                 
-                log_outputs["collecting_time"] = time() - start_collecting_time
-                self.log({"training": log_outputs})
-            
-            self.step += 1
-            last_step = self.step == self.cfg.training.num_steps
+                self.log({"training" : {"collecting_time": time() - start_collecting_time}})
 
+            # Do a training step
             start_update_time = time()
             log_outputs = self.run_step()
             
+            # Log every `log_interval` steps
             if self.cfg.training.log_interval > 0 and (
                 self.step % self.cfg.training.log_interval == 0 or last_step
             ):
                 log_outputs["update_time"] = time() - start_update_time
                 self.log({"training": log_outputs})
 
+            # Generate a batch of routings to test the model
             if self.cfg.validation.interval > 0 and (
                 self.step >= self.cfg.validation.first_step
                 and self.step % self.cfg.validation.interval == 0
@@ -181,7 +187,8 @@ class Trainer:
           chosen_placement_true_each_step,
           reward_each_step,
           log_prob_each_step,
-          value_each_step
+          value_each_step,
+          state_each_step
         ) = self.handler.collect_trajectory(
             routing=self.routing,
             actor_model=self.actor_model,
@@ -203,16 +210,18 @@ class Trainer:
                  chosen_placement_true_each_step,
                  reward_each_step,
                  log_prob_each_step,
-                 value_each_step
+                 value_each_step,
+                 state_each_step
             )
 
     def run_step(self):
         batch, old_log_probs, advantages, returns = self.replay_buffer.sample()
-        new_log_probs, new_values = self.handler.evaluate_sample(self.routing, batch, self.actor_model, self.critic_model, self.sign_net)
+        new_log_probs, new_values, entropy = self.handler.evaluate_sample(self.routing, batch, self.actor_model, self.critic_model, self.sign_net)
         
         kwargs = {"old_log_probs": old_log_probs,
                   "values": new_values,
-                  "advantages": advantages
+                  "advantages": advantages,
+                  "entropy": entropy
                  }
 
         returns = self.policy_optimizer(self.optimizer, returns, new_log_probs, **kwargs)
@@ -494,7 +503,7 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
     Vectorized blockage-aware path routing.
     """
     width, height = floorplan_size
-
+    
     # 1. Hanan grid lines from node and blockage corners
     node_coords = np.array(list(pos.values()))
     blockages_positions = np.array(blockages_positions)
@@ -529,34 +538,16 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
         in_y = (hp[:, :, 1] > bl[:, :, 1]) & (hp[:, :, 1] < tr[:, :, 1])
         inside_any = np.any(in_x & in_y, axis=1)  # shape: (P,)
     
-        # 4. Detect shared edges vectorized
-        # Along x-axis
-        x_start = x_bl[:, None]  # shape (B, 1)
-        x_end = (x_bl + w_bl)[:, None]  # shape (B, 1)
-        x_shared = np.isclose(x_end, x_start.T)  # shape (B, B)
-        x_shared_coords = np.unique(x_end[x_shared.any(axis=1)])  # shape (B,) → select x_end[i] if any match
-        
-        # Along y-axis
-        y_start = y_bl[:, None]
-        y_end = (y_bl + h_bl)[:, None]
-        y_shared = np.isclose(y_end, y_start.T)
-        y_shared_coords = np.unique(y_end[y_shared.any(axis=1)])
-    
-        # 5. Disallow points on shared edges
-        shared_mask_x = np.isin(hanan_points[:, 0], x_shared_coords)
-        shared_mask_y = np.isin(hanan_points[:, 1], y_shared_coords)
-        shared_mask = shared_mask_x | shared_mask_y
-    
-        allowed = ~inside_any & ~shared_mask
+        allowed = ~inside_any
         hanan_points = hanan_points[allowed]
 
-    # 6. Build graph
+    # 4. Build graph
     hanan_graph = nx.Graph()
     point_dict = {(x, y): idx for idx, (x, y) in enumerate(hanan_points)}
     for pt in point_dict:
         hanan_graph.add_node(pt)
 
-    # 7. Build horizontal edges
+    # 5. Build horizontal edges
     for x in x_lines:
         y_candidates = hanan_points[hanan_points[:, 0] == x][:, 1]
         y_sorted = np.sort(y_candidates)
@@ -566,7 +557,7 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
             if not _segment_blocked(p1, p2, blockages_positions, blockages_dimensions):
                 hanan_graph.add_edge(p1, p2, weight=abs(y2 - y1))
 
-    # 8. Build vertical edges
+    # 6. Build vertical edges
     for y in y_lines:
         x_candidates = hanan_points[hanan_points[:, 1] == y][:, 0]
         x_sorted = np.sort(x_candidates)
@@ -576,7 +567,7 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
             if not _segment_blocked(p1, p2, blockages_positions, blockages_dimensions):
                 hanan_graph.add_edge(p1, p2, weight=abs(x2 - x1))
 
-    # 9. Route each edge using A* and draw
+    # 7. Route each edge using A* and draw
     hanan_array = np.array(list(point_dict.keys()))
     for u, v in graph.edges():
         p_start = np.array(pos[u])
@@ -618,9 +609,6 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
 
 
 def _segment_blocked(p1, p2, block_pos, block_dims):
-    """
-    Return True if axis-aligned segment from p1 to p2 intersects any blockage.
-    """
     x1, y1 = p1
     x2, y2 = p2
 
@@ -644,11 +632,35 @@ def _segment_blocked(p1, p2, block_pos, block_dims):
         # Vertical segment
         intersects_x = (bx_min < x1) & (x1 < bx_max)
         intersects_y = (by_max > y_min) & (by_min < y_max)
+        if np.any(intersects_x & intersects_y):
+            return True
+
+        # Check shared vertical borders
+        on_border = ((bx_min == x1) | (bx_max == x1)) & intersects_y
+        blocks_on_border = np.where(on_border)[0]
+        for i in range(len(blocks_on_border)):
+            for j in range(i + 1, len(blocks_on_border)):
+                # Check if y-ranges overlap
+                a, b = blocks_on_border[i], blocks_on_border[j]
+                if by_min[a] < by_max[b] and by_min[b] < by_max[a]:
+                    return True
+
     elif y1 == y2:
         # Horizontal segment
         intersects_y = (by_min < y1) & (y1 < by_max)
         intersects_x = (bx_max > x_min) & (bx_min < x_max)
-    else:
-        return True  # not axis-aligned, invalid in Manhattan paths
+        if np.any(intersects_x & intersects_y):
+            return True
 
-    return np.any(intersects_x & intersects_y)
+        # Check shared horizontal borders
+        on_border = ((by_min == y1) | (by_max == y1)) & intersects_x
+        blocks_on_border = np.where(on_border)[0]
+        for i in range(len(blocks_on_border)):
+            for j in range(i + 1, len(blocks_on_border)):
+                a, b = blocks_on_border[i], blocks_on_border[j]
+                if bx_min[a] < bx_max[b] and bx_min[b] < bx_max[a]:
+                    return True
+    else:
+        return True  # not axis-aligned
+
+    return False

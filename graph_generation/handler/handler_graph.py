@@ -47,7 +47,7 @@ def expand_routing(
     batch = th.cat([batch, new_batch])
     route_id = th.cat([route_id, new_route_id])
 
-    switch_positions = th.cat(switch_positions_reduced, dim=0)[switch_map]
+    switch_positions = switch_positions_reduced[switch_map]
 
     return node_type, batch, route_id, new_route_id, adj_expanded, switch_positions, new_type0
 
@@ -106,7 +106,7 @@ def get_expanded_adj(
             # Now connect to the two children of each expansion  
             mask = (node_type[row] == 0)
             children_id = row[mask] # Filter to keep only connections to children of expanded clusters
-                                    # (necessarily before the route node as we identified forward edges)
+                                    # (necessarily before the route node as we selected forward edges)
             route_node_id = new_node_indices[col[mask]]
             
             # Concatenate results to B_row and B_col

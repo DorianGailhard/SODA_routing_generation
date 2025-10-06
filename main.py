@@ -105,7 +105,8 @@ def main(cfg: DictConfig):
         policy_optimizer = gg.optimizer.PPO(
             gamma=cfg.optimizer.parameters.gamma,
             clip_epsilon=cfg.optimizer.parameters.clip_epsilon,
-            value_coef=cfg.optimizer.parameters.value_coef
+            value_coef=cfg.optimizer.parameters.value_coef,
+            entropy_coef=cfg.optimizer.parameters.entropy_coef
         )
     else:
         raise ValueError(f"Unknown policy optimizer name: {cfg.optimizer.name}")

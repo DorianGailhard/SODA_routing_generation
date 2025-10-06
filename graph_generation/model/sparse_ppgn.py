@@ -31,11 +31,12 @@ class SparsePPGN(Module):
         self.init_pos_layer = Linear(init_in_features, emb_features)
         self.target_pos_layer = Linear(target_in_features, emb_features)
         self.switch_pos_layer = Linear(switch_in_features, emb_features)
+        self.state_emb = Linear(1, emb_features)
         
         # In layers
         self.init_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.target_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
-        self.switch_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
+        self.switch_in_mlp = MLP(3 * emb_features, [hidden_features, hidden_features])
         self.route_node_in_mlp = MLP(1 * emb_features, [hidden_features, hidden_features])
         self.edge_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.edge_to_predict_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
@@ -62,11 +63,13 @@ class SparsePPGN(Module):
         target_positions,
         switch_positions,
         node_emb,
+        state
     ):
         # Embedding
         init_pos_emb = self.init_pos_layer(init_positions)
         target_pos_emb = self.target_pos_layer(target_positions)
         switch_pos_emb = self.switch_pos_layer(switch_positions)
+        state_emb = self.state_emb(state)
         
         # Input
         # Initiators
@@ -94,7 +97,8 @@ class SparsePPGN(Module):
         # Switches
         x_switch = [
             switch_pos_emb,
-            node_emb[node_type==0]
+            node_emb[node_type==0],
+            state_emb
         ]
         
         x_switch = th.cat(x_switch, dim=-1)

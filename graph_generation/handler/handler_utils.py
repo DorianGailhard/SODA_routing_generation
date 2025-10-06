@@ -96,3 +96,6 @@ def edge_index_to_num(edge_index, n):
     edge_id_to_edge_num[edge_id] = th.arange(edge_id.size(0), device=edge_index.device)
     
     return edge_id_to_edge_num
+
+def compute_entropy(tensor):
+    return -(tensor * tensor.clamp(min=1e-8).log()).sum(dim=1)

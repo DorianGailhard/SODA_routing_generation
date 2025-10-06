@@ -30,17 +30,18 @@ class ReplayBuffer:
          reward,
          log_prob,
          value,
+         state,
          gamma=0.99,
          lambda_=0.95):
 
         T = len(chosen_routes)  # trajectory length
-    
+        
         for batch in range(self.batch_size):
             # --- Compute returns and advantages for this trajectory (batch index) ---
             advantages = []
             returns = []
             gae = 0.0
-    
+            
             for step in reversed(range(T)):
                 r = reward[step][batch]
                 v = value[step][batch]
@@ -56,7 +57,7 @@ class ReplayBuffer:
     
                 advantages.insert(0, adv)
                 returns.insert(0, ret)
-    
+                
             # --- Push timestep-level data ---
             for step in range(T):
                 data = ReducedGraphData(
@@ -68,7 +69,8 @@ class ReplayBuffer:
                     switch_positions=th.atleast_2d(switch_positions[step][batch]),
                     switch_expansion_true=th.atleast_1d(switch_expansion_true[step][batch]),
                     chosen_routes_true=chosen_routes[step][batch],
-                    chosen_placement_true=th.atleast_1d(chosen_placement_true[step][batch]) if len(chosen_placement_true) > 0 else None
+                    chosen_placement_true=th.atleast_1d(chosen_placement_true[step][batch]) if len(chosen_placement_true) > 0 else None,
+                    state=th.atleast_1d(state[step][batch])
                 )
     
                 self.batches.append(data)
@@ -77,8 +79,6 @@ class ReplayBuffer:
                 self.values.append(value[step][batch])
                 self.advantages.append(advantages[step])
                 self.returns.append(returns[step])
-        
-
 
     def sample(self):
         indices = random.sample(range(len(self.batches)), self.batch_size)
