@@ -12,9 +12,9 @@ replay_buffer:
 
 training:
   placement: predicted
-  depth_episode: 2
+  depth_episode: 5
   lr: 1e-4 
-  batch_size: 128
+  batch_size: 1
   num_steps: 50_000 # infinite
   log_interval: 10
   save_checkpoint: True
@@ -42,4 +42,4 @@ sign_net:
   num_layers: 3
 
 wandb:
-  logging: True
+  logging: False

@@ -91,8 +91,6 @@ class Routing:
         # Create nodes
         type_for_label = {0: "switch", 1: "init", 2: "target"}
         
-
-        
         node_indices = th.where(node_type != 3)[0]
         node_attrs = {
             i.item(): {
@@ -265,15 +263,29 @@ class Routing:
     
         # Filter out points inside any blockage
         pos = positions.unsqueeze(1)  # [n_positions, 1, 2]
-        blk_min = self.blockages_positions.unsqueeze(0)  # [1, n_blockages, 2]
-        blk_max = blk_min + self.blockages_dimensions.unsqueeze(0)  # [1, n_blockages, 2]
+        blk_min = blockage_mins.unsqueeze(0)  # [1, n_blockages, 2]
+        blk_max = blockage_maxs.unsqueeze(0)  # [1, n_blockages, 2]
     
-        inside_y = (pos[:, :, 0] >= blk_min[:, :, 0]) & (pos[:, :, 0] < blk_max[:, :, 0])
-        inside_x = (pos[:, :, 1] >= blk_min[:, :, 1]) & (pos[:, :, 1] < blk_max[:, :, 1])
+        inside_y = (pos[:, :, 0] > blk_min[:, :, 0]) & (pos[:, :, 0] < blk_max[:, :, 0])
+        inside_x = (pos[:, :, 1] > blk_min[:, :, 1]) & (pos[:, :, 1] < blk_max[:, :, 1])
         inside_any_block = (inside_y & inside_x).any(dim=1)
     
-        valid_positions = positions[~inside_any_block]
+        # Handle seam points ---
+        # A point is "on the border" of a blockage if its y matches the top/bottom edge
+        # while x is inside horizontally, OR its x matches left/right edge while y is inside vertically
+        on_horizontal_border = ((pos[:, :, 0] == blk_min[:, :, 0]) | (pos[:, :, 0] == blk_max[:, :, 0])) \
+                               & (pos[:, :, 1] >= blk_min[:, :, 1]) & (pos[:, :, 1] <= blk_max[:, :, 1])
+        on_vertical_border = ((pos[:, :, 1] == blk_min[:, :, 1]) | (pos[:, :, 1] == blk_max[:, :, 1])) \
+                             & (pos[:, :, 0] >= blk_min[:, :, 0]) & (pos[:, :, 0] <= blk_max[:, :, 0])
+    
+        on_border = on_horizontal_border | on_vertical_border  # [n_positions, n_blockages]
+        n_borders = on_border.sum(dim=1)  # count how many blockages share this point
+    
+        # Valid if not inside a block, and not on seams (≤1 border contact is fine)
+        valid_positions = positions[(~inside_any_block) & (n_borders <= 1)]
+    
         return valid_positions
+
 
     
     def get_wirelength(self, adj: SparseTensor, node_type: th.Tensor,
@@ -318,7 +330,7 @@ class Routing:
         wirelength, routelength = accumulate_distances(positions_switches[row_s2s], positions_switches[col_s2s], n_s2s, batch_switch[row_s2s], batch_size)
         total_wirelength += wirelength
         total_routelength += routelength
-    
+        
         # --------- 2. Initiator → Route → Switch (no switch before route) ----------
         route_with_switch_before = th.zeros_like(type3)
         route_with_switch_before.index_put_((col,), (type0[row] & type3[col]), accumulate=True)
@@ -347,7 +359,195 @@ class Routing:
         total_wirelength += wirelength
         total_routelength += routelength
         
+        """wire_two = self.compute_wirelength_reference(adj, node_type, positions_switches, self.init_positions, self.target_positions, batch, self.floorplan_dim, self.blockages_positions, self.blockages_dimensions)
+        print(f"total_wirelength : {total_wirelength}")
+        print(f"wire_two : {wire_two}")"""
+        
         return total_wirelength, total_routelength
+
+
+    def compute_wirelength_reference(self, adj, node_type, positions_switches, init_positions, target_positions, batch,
+                                 floorplan_size, blockages_positions, blockages_dimensions):
+        """
+        Returns: (total_length, edge_lengths) where edge_lengths is dict {(u,v): length}
+        Policy: if an edge cannot be routed (no path), its length is np.inf and total_length will become np.inf.
+                Change policy if you prefer raising or skipping unreachable edges.
+        """
+        G = self.torch_sparse_to_routing(adj, node_type, positions_switches)
+        
+        pos = {}
+        
+        for node in G.nodes():
+            # Get position from node attributes
+            x = G.nodes[node].get('x', 0)
+            y = G.nodes[node].get('y', 0)
+            
+            pos[node] = (x, y)
+        
+        blockages_positions = blockages_positions.cpu().numpy()
+        blockages_dimensions = blockages_dimensions.cpu().numpy()
+        return draw_manhattan_paths(None, G, pos, floorplan_size, blockages_positions, blockages_dimensions)
+        
+def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, blockages_dimensions):
+    """
+    Draw Manhattan paths using a Hanan grid formed by node and blockage corners.
+    Vectorized blockage-aware path routing.
+    """
+    width, height = floorplan_size
+    
+    # 1. Hanan grid lines from node and blockage corners
+    node_coords = np.array(list(pos.values()))
+    blockages_positions = np.array(blockages_positions)
+    blockages_dimensions = np.array(blockages_dimensions)
+    
+    x_lines = node_coords[:, 0]
+    y_lines = node_coords[:, 1]
+    
+    if blockages_positions.size > 0:
+        x_bl = blockages_positions[:, 0]
+        y_bl = blockages_positions[:, 1]
+        w_bl = blockages_dimensions[:, 0]
+        h_bl = blockages_dimensions[:, 1]
+        
+        x_lines = np.concatenate([x_lines, x_bl, x_bl + w_bl])
+        y_lines = np.concatenate([y_lines, y_bl, y_bl + h_bl])
+    
+    x_lines = np.unique(x_lines)
+    y_lines = np.unique(y_lines)
+    
+    # 2. Hanan point grid
+    xv, yv = np.meshgrid(x_lines, y_lines)
+    hanan_points = np.column_stack((xv.ravel(), yv.ravel()))
+    
+    # 3. Vectorized blockage interior check
+    if blockages_positions.size > 0:
+        hp = hanan_points[:, None, :]  # (P, 1, 2)
+        bl = blockages_positions[None, :, :]  # (1, B, 2)
+        tr = bl + blockages_dimensions[None, :, :]  # (1, B, 2)
+    
+        in_x = (hp[:, :, 0] > bl[:, :, 0]) & (hp[:, :, 0] < tr[:, :, 0])
+        in_y = (hp[:, :, 1] > bl[:, :, 1]) & (hp[:, :, 1] < tr[:, :, 1])
+        inside_any = np.any(in_x & in_y, axis=1)  # shape: (P,)
+    
+        allowed = ~inside_any
+        hanan_points = hanan_points[allowed]
+
+    # 4. Build graph
+    hanan_graph = nx.Graph()
+    point_dict = {(x, y): idx for idx, (x, y) in enumerate(hanan_points)}
+    for pt in point_dict:
+        hanan_graph.add_node(pt)
+
+    # 5. Build horizontal edges
+    for x in x_lines:
+        y_candidates = hanan_points[hanan_points[:, 0] == x][:, 1]
+        y_sorted = np.sort(y_candidates)
+        y_pairs = np.column_stack((y_sorted[:-1], y_sorted[1:]))
+        for y1, y2 in y_pairs:
+            p1, p2 = (x, y1), (x, y2)
+            if not _segment_blocked(p1, p2, blockages_positions, blockages_dimensions):
+                hanan_graph.add_edge(p1, p2, weight=abs(y2 - y1))
+
+    # 6. Build vertical edges
+    for y in y_lines:
+        x_candidates = hanan_points[hanan_points[:, 1] == y][:, 0]
+        x_sorted = np.sort(x_candidates)
+        x_pairs = np.column_stack((x_sorted[:-1], x_sorted[1:]))
+        for x1, x2 in x_pairs:
+            p1, p2 = (x1, y), (x2, y)
+            if not _segment_blocked(p1, p2, blockages_positions, blockages_dimensions):
+                hanan_graph.add_edge(p1, p2, weight=abs(x2 - x1))
+
+    # 7. Route each edge using A* and draw
+    hanan_array = np.array(list(point_dict.keys()))
+    wirelength = 0
+    
+    for u, v in graph.edges():
+        p_start = np.array(pos[u])
+        p_end = np.array(pos[v])
+
+        # Snap to nearest Hanan points using vectorized distance
+        dists_start = np.abs(hanan_array - p_start).sum(axis=1)
+        dists_end = np.abs(hanan_array - p_end).sum(axis=1)
+
+        start_node = tuple(hanan_array[np.argmin(dists_start)])
+        end_node = tuple(hanan_array[np.argmin(dists_end)])
+        
+        try:
+            path = nx.astar_path(
+                hanan_graph, start_node, end_node,
+                heuristic=lambda a, b: abs(a[0] - b[0]) + abs(a[1] - b[1])
+            )
+            # path is a list of coordinate tuples [(x1, y1), (x2, y2), ...]
+            length = sum(
+                abs(x1 - x2) + abs(y1 - y2)
+                for (x1, y1), (x2, y2) in zip(path, path[1:])
+            )
+            
+            wirelength += length
+        except nx.NetworkXNoPath:
+            continue
+        
+    return wirelength
+        
+
+
+def _segment_blocked(p1, p2, block_pos, block_dims):
+    x1, y1 = p1
+    x2, y2 = p2
+
+    if block_pos.size == 0:
+        return False
+
+    x_min, x_max = min(x1, x2), max(x1, x2)
+    y_min, y_max = min(y1, y2), max(y1, y2)
+
+    bx = block_pos[:, 0]
+    by = block_pos[:, 1]
+    bw = block_dims[:, 0]
+    bh = block_dims[:, 1]
+
+    bx_min = bx
+    bx_max = bx + bw
+    by_min = by
+    by_max = by + bh
+
+    if x1 == x2:
+        # Vertical segment
+        intersects_x = (bx_min < x1) & (x1 < bx_max)
+        intersects_y = (by_max > y_min) & (by_min < y_max)
+        if np.any(intersects_x & intersects_y):
+            return True
+
+        # Check shared vertical borders
+        on_border = ((bx_min == x1) | (bx_max == x1)) & intersects_y
+        blocks_on_border = np.where(on_border)[0]
+        for i in range(len(blocks_on_border)):
+            for j in range(i + 1, len(blocks_on_border)):
+                # Check if y-ranges overlap
+                a, b = blocks_on_border[i], blocks_on_border[j]
+                if by_min[a] < by_max[b] and by_min[b] < by_max[a]:
+                    return True
+
+    elif y1 == y2:
+        # Horizontal segment
+        intersects_y = (by_min < y1) & (y1 < by_max)
+        intersects_x = (bx_max > x_min) & (bx_min < x_max)
+        if np.any(intersects_x & intersects_y):
+            return True
+
+        # Check shared horizontal borders
+        on_border = ((by_min == y1) | (by_max == y1)) & intersects_x
+        blocks_on_border = np.where(on_border)[0]
+        for i in range(len(blocks_on_border)):
+            for j in range(i + 1, len(blocks_on_border)):
+                a, b = blocks_on_border[i], blocks_on_border[j]
+                if bx_min[a] < bx_max[b] and bx_min[b] < bx_max[a]:
+                    return True
+    else:
+        return True  # not axis-aligned
+
+    return False
 
 
 
@@ -369,7 +569,6 @@ class ManhattanDistanceCalculator:
         # Build corner graph and precompute all optimization data
         self.corner_graph = self._build_corner_graph()
         self.region_distances, self.entry_exit_corners = self._precompute_region_data()
-        
 
     def _compute_free_regions(self) -> Tuple[th.Tensor, th.Tensor, th.Tensor, th.Tensor]:
         """Vectorized computation of free regions using a Hanan-grid approach."""
@@ -444,9 +643,13 @@ class ManhattanDistanceCalculator:
         xs, ys, ws, hs = self.region_x, self.region_y, self.region_width, self.region_height
         n_regions = xs.shape[0]
     
+        # Quantize positions to avoid rounding mismatches
+        def quantize(v, eps=1e-6):
+            return round(float(v) / eps) * eps
+    
         # Index regions by their (x, y) positions for fast neighbor lookup
         region_lookup = {
-            (float(xs[i]), float(ys[i])): i
+            (quantize(xs[i]), quantize(ys[i])): i
             for i in range(n_regions)
         }
     
@@ -465,7 +668,7 @@ class ManhattanDistanceCalculator:
             for c_idx, corner in enumerate(corners):
                 G.add_node((r_idx, c_idx), pos=corner, region=r_idx)
     
-            # Fully connect corners inside the region (optional, can limit to edges)
+            # Fully connect corners inside the region
             for i in range(4):
                 for j in range(i + 1, 4):
                     x1, y1 = corners[i]
@@ -473,13 +676,13 @@ class ManhattanDistanceCalculator:
                     dist = abs(x1 - x2) + abs(y1 - y2)
                     G.add_edge((r_idx, i), (r_idx, j), weight=dist)
     
-        # Add edges between adjacent regions (right and bottom neighbors only)
+        # Add edges between adjacent regions (right and top neighbors only)
         for r_idx in range(n_regions):
             x, y, w, h = float(xs[r_idx]), float(ys[r_idx]), float(ws[r_idx]), float(hs[r_idx])
             corners = get_corners(r_idx)
     
             # Right neighbor
-            neighbor = region_lookup.get((x + w, y))
+            neighbor = region_lookup.get((quantize(x + w), quantize(y)))
             if neighbor is not None:
                 neighbor_corners = get_corners(neighbor)
                 # Match corners along the shared edge
@@ -490,7 +693,7 @@ class ManhattanDistanceCalculator:
                             G.add_edge((r_idx, i), (neighbor, j), weight=dist)
     
             # Bottom neighbor
-            neighbor = region_lookup.get((x, y + h))
+            neighbor = region_lookup.get((quantize(x), quantize(y + h)))
             if neighbor is not None:
                 neighbor_corners = get_corners(neighbor)
                 for i, (cx1, cy1) in enumerate(corners):
@@ -643,8 +846,8 @@ class ManhattanDistanceCalculator:
         N = p1s.shape[0]
         x1s, y1s = p1s[:, 0], p1s[:, 1]
         x2s, y2s = p2s[:, 0], p2s[:, 1]
-    
-        # -------- Region detection via vectorized strict inequalities --------
+        
+        # -------- Region detection via vectorized inequalities --------
         def find_region(xs, ys):
             x_in = (xs[:, None] >= self.region_x[None, :]) & (xs[:, None] <= (self.region_x + self.region_width)[None, :])
             y_in = (ys[:, None] >= self.region_y[None, :]) & (ys[:, None] <= (self.region_y + self.region_height)[None, :])
@@ -660,7 +863,7 @@ class ManhattanDistanceCalculator:
         region1, valid1 = find_region(x1s, y1s)
         region2, valid2 = find_region(x2s, y2s)
         valid = valid1 & valid2
-    
+        
         distances = th.full((N,), float('inf'), dtype=th.float32, device=self.device)
     
         # -------- Case 1: same region (direct Manhattan) --------
@@ -680,6 +883,7 @@ class ManhattanDistanceCalculator:
     
         # Check if path exists
         path_exists = dists_between_regions != float('inf')
+        
         if path_exists.any():
             r1 = r1[path_exists]
             r2 = r2[path_exists]
@@ -698,7 +902,7 @@ class ManhattanDistanceCalculator:
             direct_mask = flags == 5
             direct_indices = diff_mask.nonzero(as_tuple=True)[0][path_exists][direct_mask]
             distances[direct_indices] = th.abs(x1[direct_mask] - x2[direct_mask]) + th.abs(y1[direct_mask] - y2[direct_mask])
-    
+            
             # -------- Case 2b: non-aligned regions (route through corners) --------
             corner_mask = flags != 5
             if corner_mask.any():
@@ -708,11 +912,10 @@ class ManhattanDistanceCalculator:
                     y = self.region_y[region_ids]
                     w = self.region_width[region_ids]
                     h = self.region_height[region_ids]
-                    return th.stack([
-                        th.where(corner_ids == 0, x, 0.0) + th.where(corner_ids == 1, w, 0.0),
-                        th.where(corner_ids == 0, y + h, 0.0) + th.where(corner_ids == 1, y + h, 0.0) +
-                        th.where(corner_ids == 2, y, 0.0) + th.where(corner_ids == 3, y, 0.0)
-                    ], dim=-1)
+                
+                    corner_x = th.where((corner_ids == 0) | (corner_ids == 2), x, x + w)
+                    corner_y = th.where((corner_ids == 0) | (corner_ids == 1), y, y + h)
+                    return th.stack([corner_x, corner_y], dim=-1)
     
                 src_corner_pos = get_corner_pos(r1[corner_mask], entry_corners[corner_mask])
                 dst_corner_pos = get_corner_pos(r2[corner_mask], exit_corners[corner_mask])
