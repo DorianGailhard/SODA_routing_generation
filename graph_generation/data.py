@@ -2,11 +2,12 @@ import torch as th
 import networkx as nx
 from torch_sparse import SparseTensor
 
-from typing import Tuple
 import numpy as np
 
+from .wirelength import ManhattanDistanceCalculator, ManhattanDistanceCalculator_FinitePositions
+
 class Routing:
-    def __init__(self, routing):
+    def __init__(self, routing, positions_predicted_by_model):
         # Initialize the attributes for the Routing class
         self.device = "cuda" if th.cuda.is_available() else "cpu"
         
@@ -22,7 +23,10 @@ class Routing:
         self.placement_positions = self.compute_placement_positions()
 
         # Initialize Manhattan distance calculator
-        self.manhattan_calculator = ManhattanDistanceCalculator(self.floorplan_dim, self.blockages_positions, self.blockages_dimensions, self.device)
+        if not positions_predicted_by_model:
+            self.manhattan_calculator = ManhattanDistanceCalculator(self.floorplan_dim, self.blockages_positions, self.blockages_dimensions, self.device)
+        else:
+            self.manhattan_calculator = ManhattanDistanceCalculator_FinitePositions(self.floorplan_dim, self.blockages_positions, self.blockages_dimensions, self.placement_positions, self.device)
         
     def routing_to_torch_sparse(self, route_graph):
         node_mapping = {}
@@ -286,8 +290,6 @@ class Routing:
     
         return valid_positions
 
-
-    
     def get_wirelength(self, adj: SparseTensor, node_type: th.Tensor,
                    positions_switches: th.Tensor, batch: th.Tensor) :
         """
@@ -328,8 +330,8 @@ class Routing:
         row_s2s, col_s2s, n_s2s = adj_switch.coo()
         
         wirelength, routelength = accumulate_distances(positions_switches[row_s2s], positions_switches[col_s2s], n_s2s, batch_switch[row_s2s], batch_size)
-        total_wirelength += wirelength
-        total_routelength += routelength
+        total_wirelength += wirelength/2   # /2 because we count twice each edge, s1 -> s2 and s2 -> s1
+        total_routelength += routelength/2
         
         # --------- 2. Initiator → Route → Switch (no switch before route) ----------
         route_with_switch_before = th.zeros_like(type3)
@@ -359,7 +361,9 @@ class Routing:
         total_wirelength += wirelength
         total_routelength += routelength
         
-        """wire_two = self.compute_wirelength_reference(adj, node_type, positions_switches, self.init_positions, self.target_positions, batch, self.floorplan_dim, self.blockages_positions, self.blockages_dimensions)
+        # Set batch size to 1 and uncomment to compare the wirelength computed to a reference implementation using A*
+        """
+        wire_two = self.compute_wirelength_reference(adj, node_type, positions_switches, self.init_positions, self.target_positions, batch, self.floorplan_dim, self.blockages_positions, self.blockages_dimensions)
         print(f"total_wirelength : {total_wirelength}")
         print(f"wire_two : {wire_two}")"""
         
@@ -548,384 +552,3 @@ def _segment_blocked(p1, p2, block_pos, block_dims):
         return True  # not axis-aligned
 
     return False
-
-
-
-class ManhattanDistanceCalculator:
-    def __init__(self,
-                 floorplan_dim: Tuple[float, float], 
-                 blockages_positions: th.Tensor,    # shape (N, 2)
-                 blockages_dimensions: th.Tensor,   # shape (N, 2)
-                 device):
-        self.device = device
-    
-        self.width, self.height = floorplan_dim
-        self.blockages_positions = blockages_positions
-        self.blockages_dimensions = blockages_dimensions
-        
-        # Precompute free regions as tensors
-        self.region_x, self.region_y, self.region_width, self.region_height = self._compute_free_regions()
-        
-        # Build corner graph and precompute all optimization data
-        self.corner_graph = self._build_corner_graph()
-        self.region_distances, self.entry_exit_corners = self._precompute_region_data()
-
-    def _compute_free_regions(self) -> Tuple[th.Tensor, th.Tensor, th.Tensor, th.Tensor]:
-        """Vectorized computation of free regions using a Hanan-grid approach."""
-        device = self.device
-        pos = self.blockages_positions  # shape: (N, 2)
-        dim = self.blockages_dimensions  # shape: (N, 2)
-    
-        # Compute left-bottom and right-top corners
-        bl = pos  # (N, 2)
-        br = pos + dim  # (N, 2)
-        bc = (bl + br) / 2  # (N, 2)
-    
-        # Hanan grid lines: x = [0, width] + all unique bl_x, br_x, center_x
-        x_lines = th.cat([
-            th.tensor([0.0, self.width], device=device),
-            bl[:, 0], br[:, 0], bc[:, 0]
-        ])
-        y_lines = th.cat([
-            th.tensor([0.0, self.height], device=device),
-            bl[:, 1], br[:, 1], bc[:, 1]
-        ])
-    
-        # Sort and get unique grid lines
-        x_lines = th.unique(x_lines).sort().values
-        y_lines = th.unique(y_lines).sort().values
-    
-        # Form all grid cells from consecutive line pairs
-        x1 = x_lines[:-1]
-        x2 = x_lines[1:]
-        y1 = y_lines[:-1]
-        y2 = y_lines[1:]
-    
-        # Create 2D grid of all possible (x1, x2, y1, y2) rectangles
-        x1_grid, y1_grid = th.meshgrid(x1, y1, indexing='ij')  # shape: (M, K)
-        x2_grid, y2_grid = th.meshgrid(x2, y2, indexing='ij')  # shape: (M, K)
-    
-        # Flatten the grids
-        x1f = x1_grid.flatten()
-        y1f = y1_grid.flatten()
-        x2f = x2_grid.flatten()
-        y2f = y2_grid.flatten()
-    
-        # Compute candidate region bounds: (R, 4)
-        regions = th.stack([x1f, y1f, x2f, y2f], dim=1)  # shape: (R, 4)
-    
-        region_x1, region_y1, region_x2, region_y2 = regions[:, 0], regions[:, 1], regions[:, 2], regions[:, 3]
-        block_x1, block_y1 = bl[:, 0], bl[:, 1]
-        block_x2, block_y2 = br[:, 0], br[:, 1]
-    
-        # (R, B) overlap check
-        overlap_x = (region_x2[:, None] > block_x1[None, :]) & (region_x1[:, None] < block_x2[None, :])
-        overlap_y = (region_y2[:, None] > block_y1[None, :]) & (region_y1[:, None] < block_y2[None, :])
-        overlaps = overlap_x & overlap_y  # shape: (R, B)
-    
-        # Filter out overlapping regions
-        non_overlapping = ~overlaps.any(dim=1)
-        free_regions = regions[non_overlapping]
-    
-        # Return components
-        return (
-            free_regions[:, 0],  # x
-            free_regions[:, 1],  # y
-            free_regions[:, 2] - free_regions[:, 0],  # width
-            free_regions[:, 3] - free_regions[:, 1],  # height
-        )
-
-    
-    def _build_corner_graph(self) -> nx.Graph:
-        """Build graph connecting corners of adjacent non-blocked regions with Manhattan distances."""
-        G = nx.Graph()
-    
-        xs, ys, ws, hs = self.region_x, self.region_y, self.region_width, self.region_height
-        n_regions = xs.shape[0]
-    
-        # Quantize positions to avoid rounding mismatches
-        def quantize(v, eps=1e-6):
-            return round(float(v) / eps) * eps
-    
-        # Index regions by their (x, y) positions for fast neighbor lookup
-        region_lookup = {
-            (quantize(xs[i]), quantize(ys[i])): i
-            for i in range(n_regions)
-        }
-    
-        def get_corners(i: int):
-            x, y, w, h = float(xs[i]), float(ys[i]), float(ws[i]), float(hs[i])
-            return [
-                (x, y),           # bottom-left
-                (x + w, y),       # bottom-right
-                (x, y + h),       # top-left
-                (x + w, y + h),   # top-right
-            ]
-    
-        # Add nodes and internal edges
-        for r_idx in range(n_regions):
-            corners = get_corners(r_idx)
-            for c_idx, corner in enumerate(corners):
-                G.add_node((r_idx, c_idx), pos=corner, region=r_idx)
-    
-            # Fully connect corners inside the region
-            for i in range(4):
-                for j in range(i + 1, 4):
-                    x1, y1 = corners[i]
-                    x2, y2 = corners[j]
-                    dist = abs(x1 - x2) + abs(y1 - y2)
-                    G.add_edge((r_idx, i), (r_idx, j), weight=dist)
-    
-        # Add edges between adjacent regions (right and top neighbors only)
-        for r_idx in range(n_regions):
-            x, y, w, h = float(xs[r_idx]), float(ys[r_idx]), float(ws[r_idx]), float(hs[r_idx])
-            corners = get_corners(r_idx)
-    
-            # Right neighbor
-            neighbor = region_lookup.get((quantize(x + w), quantize(y)))
-            if neighbor is not None:
-                neighbor_corners = get_corners(neighbor)
-                # Match corners along the shared edge
-                for i, (cx1, cy1) in enumerate(corners):
-                    for j, (cx2, cy2) in enumerate(neighbor_corners):
-                        if abs(cx1 - cx2) < 1e-6 and abs(cy1 - cy2) < 1e-6:
-                            dist = abs(cx1 - cx2) + abs(cy1 - cy2)
-                            G.add_edge((r_idx, i), (neighbor, j), weight=dist)
-    
-            # Bottom neighbor
-            neighbor = region_lookup.get((quantize(x), quantize(y + h)))
-            if neighbor is not None:
-                neighbor_corners = get_corners(neighbor)
-                for i, (cx1, cy1) in enumerate(corners):
-                    for j, (cx2, cy2) in enumerate(neighbor_corners):
-                        if abs(cx1 - cx2) < 1e-6 and abs(cy1 - cy2) < 1e-6:
-                            dist = abs(cx1 - cx2) + abs(cy1 - cy2)
-                            G.add_edge((r_idx, i), (neighbor, j), weight=dist)
-    
-        return G
-
-    
-    def _precompute_region_data(self) -> Tuple[th.Tensor, th.Tensor]:
-        """Precompute region pairwise distances and entry/exit corner indices and alignment flags."""
-        G = self.corner_graph
-        n_regions = self.region_x.shape[0]
-    
-        # Compute all pairs shortest paths distances between corners
-        # Use Floyd-Warshall or Johnson's algorithm for sparse graph
-        dist_matrix = dict(nx.all_pairs_dijkstra_path_length(G, weight='weight'))
-        
-        # Initialize region_distances with inf, diagonal 0
-        region_distances = th.full((n_regions, n_regions), float('inf'), dtype=th.float32, device=self.device)
-        region_distances.fill_diagonal_(0)
-        
-        # Initialize entry_exit_corners tensor with -1
-        entry_exit_corners = th.full((n_regions, n_regions, 3), -1, dtype=th.int32, device=self.device)
-        
-        # Prepare arrays for region bounding boxes for vectorized overlap check
-        x = self.region_x.cpu().numpy()
-        y = self.region_y.cpu().numpy()
-        w = self.region_width.cpu().numpy()
-        h = self.region_height.cpu().numpy()
-        
-        lefts = x
-        rights = x + w
-        bottoms = y
-        tops = y + h
-        
-        # Precompute blockages as numpy arrays for vectorized check
-        bl_x = np.array([float(pos[0]) for pos in self.blockages_positions])
-        bl_y = np.array([float(pos[1]) for pos in self.blockages_positions])
-        bl_w = np.array([float(dim[0]) for dim in self.blockages_dimensions])
-        bl_h = np.array([float(dim[1]) for dim in self.blockages_dimensions])
-        bl_rights = bl_x + bl_w
-        bl_tops = bl_y + bl_h
-        
-        # Helper vectorized is_clear_path
-        def is_clear_path_vectorized(i_arr, j_arr):
-            # Get region bounding boxes for pairs
-            l1, l2 = lefts[i_arr], lefts[j_arr]
-            r1, r2 = rights[i_arr], rights[j_arr]
-            b1, b2 = bottoms[i_arr], bottoms[j_arr]
-            t1, t2 = tops[i_arr], tops[j_arr]
-    
-            # Determine vertical or horizontal adjacency
-            tol = 1e-6
-            vertical_adj = (np.abs(l1 - l2) < tol) & (np.abs(r1 - r2) < tol) & ((t1 <= b2) | (t2 <= b1))
-            horizontal_adj = (np.abs(b1 - b2) < tol) & (np.abs(t1 - t2) < tol) & ((r1 <= l2) | (r2 <= l1))
-    
-            clear = np.zeros_like(vertical_adj, dtype=bool)
-    
-            # Vertical adjacency case
-            if vertical_adj.any():
-                idx = np.where(vertical_adj)[0]
-                for k in idx:
-                    x_range = (l1[k], r1[k])
-                    y_range = (min(t1[k], t2[k]), max(b1[k], b2[k]))
-                    # Check overlap with all blockages
-                    overlap = np.any(~((bl_rights <= x_range[0]) | (bl_x >= x_range[1]) | (bl_tops <= y_range[0]) | (bl_y >= y_range[1])))
-                    clear[k] = not overlap
-    
-            # Horizontal adjacency case
-            if horizontal_adj.any():
-                idx = np.where(horizontal_adj)[0]
-                for k in idx:
-                    y_range = (b1[k], t1[k])
-                    x_range = (min(r1[k], r2[k]), max(l1[k], l2[k]))
-                    overlap = np.any(~((bl_rights <= x_range[0]) | (bl_x >= x_range[1]) | (bl_tops <= y_range[0]) | (bl_y >= y_range[1])))
-                    clear[k] = not overlap
-    
-            return clear
-    
-        # For each region pair, find minimal corner-corner distance and corresponding corners
-        # Instead of nested loops, build pairwise arrays and vectorize
-        pairs_i, pairs_j = [], []
-        for i in range(n_regions):
-            for j in range(i+1, n_regions):
-                pairs_i.append(i)
-                pairs_j.append(j)
-        pairs_i = np.array(pairs_i)
-        pairs_j = np.array(pairs_j)
-    
-        # Vectorized minimal distance and corner pairs:
-        best_dists = np.full(len(pairs_i), np.inf)
-        best_src_corners = np.full(len(pairs_i), -1)
-        best_dst_corners = np.full(len(pairs_i), -1)
-    
-        for src_corner_idx in range(4):
-            for dst_corner_idx in range(4):
-                # Map region corner to global corner node id
-                src_nodes = [ (pairs_i[k], src_corner_idx) for k in range(len(pairs_i)) ]
-                dst_nodes = [ (pairs_j[k], dst_corner_idx) for k in range(len(pairs_j)) ]
-    
-                # Retrieve distances from dist_matrix dict:
-                # dist_matrix[src_node] = {dst_node: dist, ...}
-                # The nodes are tuples like (region, corner)
-                dists = []
-                for k in range(len(pairs_i)):
-                    src = src_nodes[k]
-                    dst = dst_nodes[k]
-                    d = dist_matrix.get(src, {}).get(dst, np.inf)
-                    dists.append(d)
-                dists = np.array(dists)
-    
-                improved = dists < best_dists
-                best_dists[improved] = dists[improved]
-                best_src_corners[improved] = src_corner_idx
-                best_dst_corners[improved] = dst_corner_idx
-    
-        # Determine clear paths vectorized
-        clear_paths = is_clear_path_vectorized(pairs_i, pairs_j)
-        
-        # Write results symmetrically
-        for idx, (i, j) in enumerate(zip(pairs_i, pairs_j)):
-            d = best_dists[idx]
-            if d == np.inf:
-                continue
-            region_distances[i, j] = d
-            region_distances[j, i] = d
-    
-            aligned_flag = 5 if clear_paths[idx] else -1
-            entry_exit_corners[i, j] = th.tensor([best_src_corners[idx], best_dst_corners[idx], aligned_flag], device=self.device)
-            entry_exit_corners[j, i] = th.tensor([best_dst_corners[idx], best_src_corners[idx], aligned_flag], device=self.device)
-            
-        return region_distances, entry_exit_corners
-
-
-    
-    def calculate_distances(self, p1s: th.Tensor, p2s: th.Tensor) -> th.Tensor:
-        """
-        Fully vectorized optimized distance calculation between point pairs.
-    
-        Args:
-            p1s: (N, 2) tensor of source points
-            p2s: (N, 2) tensor of destination points
-    
-        Returns:
-            distances: (N,) tensor of Manhattan distances (inf if unreachable)
-        """
-        N = p1s.shape[0]
-        x1s, y1s = p1s[:, 0], p1s[:, 1]
-        x2s, y2s = p2s[:, 0], p2s[:, 1]
-        
-        # -------- Region detection via vectorized inequalities --------
-        def find_region(xs, ys):
-            x_in = (xs[:, None] >= self.region_x[None, :]) & (xs[:, None] <= (self.region_x + self.region_width)[None, :])
-            y_in = (ys[:, None] >= self.region_y[None, :]) & (ys[:, None] <= (self.region_y + self.region_height)[None, :])
-            inside = x_in & y_in
-            found_region = th.where(
-                inside.any(dim=1),
-                inside.float().argmax(dim=1),
-                th.full((xs.shape[0],), -1, dtype=th.long, device=self.device)
-            )
-            valid = inside.any(dim=1)
-            return found_region, valid
-    
-        region1, valid1 = find_region(x1s, y1s)
-        region2, valid2 = find_region(x2s, y2s)
-        valid = valid1 & valid2
-        
-        distances = th.full((N,), float('inf'), dtype=th.float32, device=self.device)
-    
-        # -------- Case 1: same region (direct Manhattan) --------
-        same_region = (region1 == region2) & valid
-        distances[same_region] = th.abs(x1s[same_region] - x2s[same_region]) + th.abs(y1s[same_region] - y2s[same_region])
-    
-        # -------- Case 2: different regions --------
-        diff_mask = (region1 != region2) & valid
-    
-        r1 = region1[diff_mask]
-        r2 = region2[diff_mask]
-    
-        x1, y1 = x1s[diff_mask], y1s[diff_mask]
-        x2, y2 = x2s[diff_mask], y2s[diff_mask]
-    
-        dists_between_regions = self.region_distances[r1, r2]  # (M,)
-    
-        # Check if path exists
-        path_exists = dists_between_regions != float('inf')
-        
-        if path_exists.any():
-            r1 = r1[path_exists]
-            r2 = r2[path_exists]
-            x1 = x1[path_exists]
-            y1 = y1[path_exists]
-            x2 = x2[path_exists]
-            y2 = y2[path_exists]
-            dists_between_regions = dists_between_regions[path_exists]
-    
-            # Get entry/exit corner ids and flags
-            entry_corners = self.entry_exit_corners[r1, r2, 0]  # (M,)
-            exit_corners  = self.entry_exit_corners[r1, r2, 1]  # (M,)
-            flags         = self.entry_exit_corners[r1, r2, 2]  # (M,)
-    
-            # -------- Case 2a: aligned regions (flag == 5) --------
-            direct_mask = flags == 5
-            direct_indices = diff_mask.nonzero(as_tuple=True)[0][path_exists][direct_mask]
-            distances[direct_indices] = th.abs(x1[direct_mask] - x2[direct_mask]) + th.abs(y1[direct_mask] - y2[direct_mask])
-            
-            # -------- Case 2b: non-aligned regions (route through corners) --------
-            corner_mask = flags != 5
-            if corner_mask.any():
-                # Get positions of corners for r1 and r2 using their corner IDs
-                def get_corner_pos(region_ids, corner_ids):
-                    x = self.region_x[region_ids]
-                    y = self.region_y[region_ids]
-                    w = self.region_width[region_ids]
-                    h = self.region_height[region_ids]
-                
-                    corner_x = th.where((corner_ids == 0) | (corner_ids == 2), x, x + w)
-                    corner_y = th.where((corner_ids == 0) | (corner_ids == 1), y, y + h)
-                    return th.stack([corner_x, corner_y], dim=-1)
-    
-                src_corner_pos = get_corner_pos(r1[corner_mask], entry_corners[corner_mask])
-                dst_corner_pos = get_corner_pos(r2[corner_mask], exit_corners[corner_mask])
-    
-                d1 = th.abs(x1[corner_mask] - src_corner_pos[:, 0]) + th.abs(y1[corner_mask] - src_corner_pos[:, 1])
-                d2 = th.abs(x2[corner_mask] - dst_corner_pos[:, 0]) + th.abs(y2[corner_mask] - dst_corner_pos[:, 1])
-                d_mid = dists_between_regions[corner_mask]
-    
-                final_dist = d1 + d_mid + d2
-                dst_indices = diff_mask.nonzero(as_tuple=True)[0][path_exists][corner_mask]
-                distances[dst_indices] = final_dist
-    
-        return distances

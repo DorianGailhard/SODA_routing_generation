@@ -23,7 +23,7 @@ def main(cfg: DictConfig):
         with open(Path("./data") / f"{cfg.dataset.name}.pkl", "rb") as f:
             routing = pickle.load(f)
 
-    routing = gg.data.Routing(routing)
+    routing = gg.data.Routing(routing=routing, positions_predicted_by_model=(cfg.training.placement=="predicted"))
 
     # Metrics
     validation_metrics = [
@@ -75,7 +75,7 @@ def main(cfg: DictConfig):
             dropout=cfg.actor_model.dropout
         )
     else:
-        raise ValueError(f"Unknown model name: {cfg.actor_model.name}")
+        raise ValueError(f"Unknown actor model name: {cfg.actor_model.name}")
     
     
     if cfg.optimizer.compute_value_function:
@@ -85,7 +85,7 @@ def main(cfg: DictConfig):
                 hidden_dim=cfg.critic_model.emb_features,
             )
         else:
-            raise ValueError(f"Unknown model name: {cfg.actor_model.name}")
+            raise ValueError(f"Unknown critic model name: {cfg.critic_model.name}")
     else:
         critic_model = None
         
