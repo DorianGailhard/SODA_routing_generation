@@ -54,13 +54,17 @@ class Trainer:
         
         
         params = list(self.actor_model.parameters())
+        
+        if sign_net is not None:
+            params += list(self.sign_net.parameters())
+        
         if self.cfg.optimizer.compute_value_function:
             params += list(self.critic_model.parameters())
             
         self.optimizer = AdamW(params, cfg.training.lr)
         self.policy_optimizer = policy_optimizer
         
-        self.replay_buffer = ReplayBuffer(cfg.training.batch_size)
+        self.replay_buffer = ReplayBuffer(cfg.replay_buffer.batch_size_collect, cfg.replay_buffer.batch_size_eval)
         
         self.step = 0
         
@@ -169,43 +173,46 @@ class Trainer:
                     self.save_checkpoint()
 
     def collect_trajectory_to_buffer(self):
-        ( adj_each_step,
-          node_type_each_step,
-          routes_two_steps_each_step,
-          routes_three_steps_each_step,
-          spectral_features_each_step,
-          switch_positions_each_step,
-          switch_expansion_true_each_step,
-          chosen_routes_each_step,
-          chosen_placement_true_each_step,
-          reward_each_step,
-          log_prob_each_step,
-          value_each_step,
-          state_each_step
-        ) = self.handler.collect_trajectory(
-            routing=self.routing,
-            actor_model=self.actor_model,
-            critic_model=self.critic_model,
-            sign_net=self.sign_net,
-            placement=self.placement,
-            depth_episode=self.cfg.training.depth_episode
-        )
-            
-        self.replay_buffer.push(
-                 adj_each_step,
-                 node_type_each_step,
-                 routes_two_steps_each_step,
-                 routes_three_steps_each_step,
-                 spectral_features_each_step,
-                 switch_positions_each_step,
-                 switch_expansion_true_each_step,
-                 chosen_routes_each_step,
-                 chosen_placement_true_each_step,
-                 reward_each_step,
-                 log_prob_each_step,
-                 value_each_step,
-                 state_each_step
+        for i in range(self.cfg.replay_buffer.n_pass_collect):
+            ( batch_each_step,
+              adj_each_step,
+              node_type_each_step,
+              routes_two_steps_each_step,
+              routes_three_steps_each_step,
+              spectral_features_each_step,
+              switch_positions_each_step,
+              switch_expansion_true_each_step,
+              chosen_routes_each_step,
+              chosen_placement_true_each_step,
+              reward_each_step,
+              log_prob_each_step,
+              value_each_step,
+              state_each_step
+            ) = self.handler.collect_trajectory(
+                routing=self.routing,
+                actor_model=self.actor_model,
+                critic_model=self.critic_model,
+                sign_net=self.sign_net,
+                placement=self.placement,
+                depth_episode=self.cfg.training.depth_episode
             )
+                
+            self.replay_buffer.push(
+                     batch_each_step,
+                     adj_each_step,
+                     node_type_each_step,
+                     routes_two_steps_each_step,
+                     routes_three_steps_each_step,
+                     spectral_features_each_step,
+                     switch_positions_each_step,
+                     switch_expansion_true_each_step,
+                     chosen_routes_each_step,
+                     chosen_placement_true_each_step,
+                     reward_each_step,
+                     log_prob_each_step,
+                     value_each_step,
+                     state_each_step
+                )
 
     def run_step(self):
         batch, old_log_probs, advantages, returns = self.replay_buffer.sample()
@@ -217,11 +224,11 @@ class Trainer:
                   "entropy": entropy
                  }
 
-        returns = self.policy_optimizer(self.optimizer, returns, new_log_probs, **kwargs)
+        logs = self.policy_optimizer(self.optimizer, returns, new_log_probs, **kwargs)
         
         # Will be logged
         log_outputs = {}
-        log_outputs["returns"] = returns.mean().item()
+        log_outputs |= logs
 
         return log_outputs
 

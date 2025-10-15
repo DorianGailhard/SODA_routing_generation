@@ -29,4 +29,4 @@ class Reinforce(Optimizer):
         loss.backward()  # Backpropagate to compute gradients
         optimizer.step()  # Update the policy network parameters
         
-        return returns
+        return {"loss": loss.mean().item()}

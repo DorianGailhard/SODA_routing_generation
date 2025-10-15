@@ -4,20 +4,21 @@ defaults:
   - optimizer: ppo
 
 spectral:
-  num_features: 2
-  normalized_laplacian: True
+  num_features: 0
   
 replay_buffer:
-  collect_interval: 10
+  collect_interval: 128 # Number of steps between resampling of trajectories
+  n_pass_collect: 8 # Number of times we sample batch_size_collect trajectories (to avoid OOM)
+  batch_size_collect: 256 # Batch size when collecting trajectories
+  batch_size_eval: 128 # Batch size when training on the collected samples
 
 training:
   placement: predicted
-  depth_episode: 3
-  lr: 1e-4 
-  batch_size: 128
-  num_steps: 50_000 # infinite
+  depth_episode: 4
+  lr: 1e-4
+  num_steps: 200_000 # infinite
   log_interval: 10
-  save_checkpoint: True
+  save_checkpoint: False
   resume: False # if True, resume from last checkpoint, if number, resume from that step
 
 validation:

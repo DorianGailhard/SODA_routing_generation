@@ -77,7 +77,7 @@ def get_routes_to_predict(
     return routes_two_steps, routes_three_steps
 
 
-def compute_route_probs(
+def compute_route_score(
     routes: th.Tensor,
     n: int,
     edge_num_to_num_in_pred: th.Tensor,
@@ -92,7 +92,7 @@ def compute_route_probs(
         edge_num_to_num_in_pred: Mapping between 2D indices [source, end] of edges and their index in the predicted tensor from the model.
         route_edge_pred: Predictions for all the edges.
     Returns:
-        Probabilitiy of each route.
+        Score of each route.
     """
     if routes.numel() > 0:
         # Convert edge pairs to unique edge IDs

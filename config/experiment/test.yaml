@@ -7,6 +7,3 @@ name: test
 
 dataset:
   name: test
-  
-spectral:
-  num_features: 2

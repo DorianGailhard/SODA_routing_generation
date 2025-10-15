@@ -93,7 +93,8 @@ def main(cfg: DictConfig):
     # Object that will handle everything regarding the hierarchical pipeline
     handler = gg.Handler(
         predict_placement=(cfg.training.placement == "predicted"),
-        batch_size=cfg.training.batch_size,
+        batch_size_collect=cfg.replay_buffer.batch_size_collect,
+        batch_size_eval=cfg.replay_buffer.batch_size_eval,
         spectrum_extractor=spectrum_extractor,
         emb_features=cfg.actor_model.emb_features,
     )

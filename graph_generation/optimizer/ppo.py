@@ -56,4 +56,20 @@ class PPO(Optimizer):
         total_loss.backward()
         optimizer.step()
 
-        return returns
+        # Additional PPO metrics
+        with torch.no_grad():
+            approx_kl = torch.mean(old_log_probs - log_probs).item()
+            clip_fraction = torch.mean((torch.abs(ratios - 1.0) > self.clip_epsilon).float()).item()
+    
+        return {
+            "total_loss": total_loss.item(),
+            "policy_loss": policy_loss.item(),
+            "value_loss": value_loss.item(),
+            "entropy": entropy_loss.item(),
+            "approx_kl": approx_kl,
+            "clip_fraction": clip_fraction,
+            "advantages_mean": advantages.mean().item(),
+            "advantages_std": advantages.std().item(),
+            "value_pred_mean": values.mean().item(),
+            "returns_mean": returns.mean().item(),
+        }
