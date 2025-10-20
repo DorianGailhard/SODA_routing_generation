@@ -271,9 +271,6 @@ class Handler:
             if self.predict_placement:
                 chosen_placement_true_each_step.append(chosen_placement_with_isolated_nodes)
             
-            if switch_expansion.max() <= 1:
-                break
-            
         if test:
             adjs, node_types = unbatch_adj(adj, batch, node_type, self.batch_size_collect)
             generated_samples = []
@@ -544,7 +541,7 @@ class Handler:
         # Once we have the routing / placement, compute reward and probability for the chosen action
         if last_step_flag:
             wirelength, routelength = routing.get_wirelength(adj, node_type, switch_positions, batch)
-            reward = -(wirelength + 0.5*routelength) # Minus sign because we want to minimize the wirelength
+            reward = -(wirelength + 0.5*routelength)/10_000 # Minus sign because we want to minimize the wirelength
         else:
             reward = th.zeros(self.batch_size_collect, dtype=th.float, device=batch.device)
         

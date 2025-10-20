@@ -30,12 +30,17 @@ class PPO(Optimizer):
         - kwargs: Extra PPO-specific arguments:
             - old_log_probs (torch.Tensor): Log probs of actions taken (from old policy).
             - values (torch.Tensor): Value predictions from current policy.
+            - old_values (torch.Tensor): Value predictions from old policy.
             - entropy (torch.Tensor): Entropy from current policy.
         """
         old_log_probs = kwargs["old_log_probs"]                   # shape: [batch_size]
         values = kwargs["values"]                                 # shape: [batch_size]
+        old_values = kwargs["old_values"]                                 # shape: [batch_size]
         advantages = kwargs["advantages"]                         # shape: [batch_size]
         entropy = kwargs["entropy"]                               # shape: [batch_size]
+        
+        # Normalize advantages
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
         
         # Ratio of new to old policy probabilities
         ratios = torch.exp(log_probs - old_log_probs)
@@ -46,8 +51,13 @@ class PPO(Optimizer):
         
         # Losses
         policy_loss = -torch.mean(torch.min(surr1, surr2))
-        value_loss = F.mse_loss(values, returns)
         entropy_loss = entropy.mean()
+        
+        # Clipped value loss
+        values_clipped = old_values + torch.clamp(values - old_values, -self.clip_epsilon, self.clip_epsilon)
+        value_loss_unclipped = (values - returns) ** 2
+        value_loss_clipped = (values_clipped - returns) ** 2
+        value_loss = 0.5 * torch.mean(torch.max(value_loss_unclipped, value_loss_clipped))
         
         total_loss = policy_loss + self.value_coef * value_loss - self.entropy_coef * entropy_loss
         

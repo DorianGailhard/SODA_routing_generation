@@ -328,7 +328,7 @@ class ManhattanDistanceCalculator:
     
     
     
-# When placement is predicted by the model, there are a finite number of possibilites, we can precompute the wirelength exactly
+# When placement is predicted by the model, there is a finite number of possibilites, we can precompute the wirelength exactly
 class ManhattanDistanceCalculator_FinitePositions:    
     def __init__(self,
                  floorplan_dim: Tuple[float, float], 

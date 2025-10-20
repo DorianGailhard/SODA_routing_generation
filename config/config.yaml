@@ -8,9 +8,9 @@ spectral:
   
 replay_buffer:
   collect_interval: 128 # Number of steps between resampling of trajectories
-  n_pass_collect: 8 # Number of times we sample batch_size_collect trajectories (to avoid OOM)
+  n_pass_collect: 16 # Number of times we sample batch_size_collect trajectories (to avoid OOM)
   batch_size_collect: 256 # Batch size when collecting trajectories
-  batch_size_eval: 128 # Batch size when training on the collected samples
+  batch_size_eval: 256 # Batch size when training on the collected samples
 
 training:
   placement: predicted

@@ -133,6 +133,7 @@ class ReplayBuffer:
         indices = random.sample(range(len(self.batches)), self.batch_size_eval)
         return (
             Batch.from_data_list([self.batches[i] for i in indices]),
+            self.values[indices],
             self.log_probs[indices],
             self.advantages[indices],
             self.returns[indices]

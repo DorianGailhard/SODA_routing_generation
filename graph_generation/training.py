@@ -215,22 +215,19 @@ class Trainer:
                 )
 
     def run_step(self):
-        batch, old_log_probs, advantages, returns = self.replay_buffer.sample()
+        batch, old_values, old_log_probs, advantages, returns = self.replay_buffer.sample()
         new_log_probs, new_values, entropy = self.handler.evaluate_sample(self.routing, batch, self.actor_model, self.critic_model, self.sign_net)
         
         kwargs = {"old_log_probs": old_log_probs,
                   "values": new_values,
+                  "old_values": old_values,
                   "advantages": advantages,
                   "entropy": entropy
                  }
 
         logs = self.policy_optimizer(self.optimizer, returns, new_log_probs, **kwargs)
         
-        # Will be logged
-        log_outputs = {}
-        log_outputs |= logs
-
-        return log_outputs
+        return logs
 
     def run_test(self):
         """Compute metrics on the generated samples and save them."""
