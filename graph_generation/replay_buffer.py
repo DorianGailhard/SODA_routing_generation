@@ -1,10 +1,5 @@
-from torch_geometric.data import Batch
 import torch as th
-from torch_scatter import scatter
-
-from torch_geometric.data import Data
 from torch_geometric.typing import SparseTensor
-import random
 
 class ReplayBuffer:
     def __init__(self, batch_size_collect, batch_size_eval):
@@ -80,6 +75,9 @@ class ReplayBuffer:
         self.advantages.append(advantages.reshape(-1))
         self.returns.append(returns.reshape(-1))
         
+        self.last_step_flag.extend([th.full((self.batch_size_collect,), False, dtype=th.bool, device=device) for _ in range(len(batch))])
+        self.last_step_flag[-1][:] = True
+        
         # --- Store raw lists ---
         self.batch.extend(batch)
         self.adj.extend(adj)
@@ -92,9 +90,6 @@ class ReplayBuffer:
         self.chosen_routes.extend(chosen_routes)
         self.chosen_placement_true.extend(chosen_placement_true)
         self.state.extend(state)
-        
-        self.last_step_flag.extend([th.full((self.batch_size_collect,), False, dtype=th.bool, device=device) for _ in range(len(batch))])
-        self.last_step_flag[-1][:] = True
                                     
     
     def collate(self):
@@ -157,7 +152,7 @@ class ReplayBuffer:
         self.chosen_placement_true = th.cat(self.chosen_placement_true, dim=0)
         self.state = th.cat(self.state, dim=0)
     
-        # --- Collate RL signals (already 1D) ---
+        # --- Collate RL signals ---
         self.rewards = th.cat(self.rewards)
         self.log_probs = th.cat(self.log_probs)
         self.values = th.cat(self.values)
@@ -174,7 +169,7 @@ class ReplayBuffer:
         num_batches = int(self.batch.max().item() + 1)
     
         # --- Randomly sample batch indices using torch (not random) ---
-        selected_batches = th.randperm(num_batches, device=device)[: self.batch_size_eval]
+        selected_batches, _ = th.randperm(num_batches, device=device)[: self.batch_size_eval].sort()
     
         # --- Node masks ---
         mask_nodes = th.isin(self.batch, selected_batches)
@@ -239,37 +234,3 @@ class ReplayBuffer:
 
     def clear(self):
         self.__init__(self.batch_size_collect, self.batch_size_eval)
-
-
-class ReducedGraphData(Data):
-    def __init__(self, **kwargs):
-        if not kwargs:
-            super().__init__()
-            return
-        
-        super().__init__(x=th.zeros(kwargs["adj"].size(0)))
-        for key, value in kwargs.items():
-            if value is None:
-                continue
-            elif isinstance(value, int):
-                value = th.tensor(value).type(th.long)
-            elif isinstance(value, SparseTensor):
-                pass
-            elif isinstance(value, th.Tensor):
-                pass
-            else:
-                raise ValueError(f"Unsupported type {type(value)} for key {key}")
-
-            setattr(self, key, value)
-
-    def __cat_dim__(self, key, value, *args, **kwargs):
-        # For SparseTensor, concat diagonally (default PyG behavior)
-        if isinstance(value, SparseTensor):
-            return (0, 1)
-        return super().__cat_dim__(key, value, *args, **kwargs)
-
-    def __inc__(self, key, value, *args, **kwargs):
-        # Treat route edges like edge_index: increment by num nodes
-        if key in ['routes_two_steps', 'routes_three_steps']:
-            return self.x.size(0)  # Number of nodes
-        return super().__inc__(key, value, *args, **kwargs)

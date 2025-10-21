@@ -15,7 +15,7 @@ replay_buffer:
 training:
   placement: predicted
   depth_episode: 4
-  lr: e-4
+  lr: 1e-4
   num_steps: 200_000 # infinite
   log_interval: 10
   save_checkpoint: False
