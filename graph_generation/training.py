@@ -163,8 +163,7 @@ class Trainer:
 
             # Generate a batch of routings to test the model
             if self.cfg.validation.interval > 0 and (
-                self.step >= self.cfg.validation.first_step
-                and self.step % self.cfg.validation.interval == 0
+                (self.step - self.cfg.validation.first_step) % self.cfg.validation.interval == 0
                 or last_step
             ):
                 self.run_test()
@@ -213,6 +212,8 @@ class Trainer:
                      value_each_step,
                      state_each_step
                 )
+        
+        self.replay_buffer.collate()
 
     def run_step(self):
         batch, old_values, old_log_probs, advantages, returns = self.replay_buffer.sample()

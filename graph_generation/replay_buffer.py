@@ -1,5 +1,6 @@
 from torch_geometric.data import Batch
 import torch as th
+from torch_scatter import scatter
 
 from torch_geometric.data import Data
 from torch_geometric.typing import SparseTensor
@@ -7,146 +8,237 @@ import random
 
 class ReplayBuffer:
     def __init__(self, batch_size_collect, batch_size_eval):
-        self.batches = []
-        self.rewards = None
-        self.log_probs = None
-        self.advantages = None
-        self.returns = None
-        self.values = None
+        # Lists for environment states
+        self.batch = []
+        self.adj = []
+        self.node_type = []
+        self.routes_two_steps = []
+        self.routes_three_steps = []
+        self.spectral_features = []
+        self.switch_positions = []
+        self.switch_expansion_true = []
+        self.chosen_routes = []
+        self.chosen_placement_true = []
+        self.state = []
+        
+        # Scalars/tensors for RL training signals
+        self.rewards = []
+        self.log_probs = []
+        self.values = []
+        self.advantages = []
+        self.returns = []
+        self.last_step_flag = []
         
         self.batch_size_collect = batch_size_collect
         self.batch_size_eval = batch_size_eval
 
     def push(self,
-         batch,
-         adj,
-         node_type,
-         routes_two_steps,
-         routes_three_steps,
-         spectral_features,
-         switch_positions,
-         switch_expansion_true,
-         chosen_routes,
-         chosen_placement_true,
-         reward,
-         log_prob,
-         value,
-         state,
-         gamma=0.99,
-         lambda_=0.95):
-        # Compute advantage and return
-        rewards_stacked = th.stack(reward, dim=0)  # [T, batch_size]
-        values_stacked = th.stack(value, dim=0)    # [T, batch_size]
-        log_probs_stacked = th.stack(log_prob, dim=0)  # [T, batch_size]
-        
-        T, B = rewards_stacked.shape  # [timesteps, batch_size]
+             batch,
+             adj,
+             node_type,
+             routes_two_steps,
+             routes_three_steps,
+             spectral_features,
+             switch_positions,
+             switch_expansion_true,
+             chosen_routes,
+             chosen_placement_true,
+             reward,
+             log_prob,
+             value,
+             state,
+             gamma=0.99,
+             lambda_=0.95):
+        """
+        Extend the buffer with lists of tensors (no per-sample splitting).
+        Compute advantages and returns, then append them as concatenated tensors.
+        """        
+        # --- Compute GAE (Generalized Advantage Estimation) ---
+        rewards_stacked = th.stack(reward, dim=0)          # [T, B]
+        values_stacked = th.stack(value, dim=0)            # [T, B]
+        log_probs_stacked = th.stack(log_prob, dim=0)      # [T, B]
+
+        T, B = rewards_stacked.shape
         device = rewards_stacked.device
-        
-        # Append a 0 for V_{T} since episode ends (no bootstrap)
-        next_values = th.cat([values_stacked[1:], th.zeros(1, B, device=device)], dim=0)  # [T, B]
-        
-        # Temporal-difference residuals δ_t = r_t + γ * V_{t+1} − V_t
-        deltas = rewards_stacked + gamma * next_values - values_stacked  # [T, B]
-        
-        # Vectorized GAE computation using reversed cumulative sum
+
+        next_values = th.cat([values_stacked[1:], th.zeros(1, B, device=device)], dim=0)
+        deltas = rewards_stacked + gamma * next_values - values_stacked
+
         gl = gamma * lambda_
-        powers = gl ** th.arange(T, device=device, dtype=values_stacked.dtype)   # [1, gl, gl^2, ...]
+        powers = gl ** th.arange(T, device=device, dtype=values_stacked.dtype)
         inv_powers = 1.0 / powers
+
+        deltas_rev = deltas.flip(0) * inv_powers.unsqueeze(1)
+        gae_rev = th.cumsum(deltas_rev, dim=0)
+        advantages = (gae_rev * powers.unsqueeze(1)).flip(0)
+        returns = advantages + values_stacked
+
+        # --- Append training signals ---
+        self.rewards.append(rewards_stacked.reshape(-1))
+        self.log_probs.append(log_probs_stacked.reshape(-1))
+        self.values.append(values_stacked.reshape(-1))
+        self.advantages.append(advantages.reshape(-1))
+        self.returns.append(returns.reshape(-1))
         
-        # Pre-weight reversed deltas with inverse powers, cumsum, then re-weight and flip back
-        deltas_rev = deltas.flip(0) * inv_powers.unsqueeze(1)   # [T, B]
-        gae_rev = th.cumsum(deltas_rev, dim=0)                  # [T, B]
-        advantages = (gae_rev * powers.unsqueeze(1)).flip(0)    # [T, B]
+        # --- Store raw lists ---
+        self.batch.extend(batch)
+        self.adj.extend(adj)
+        self.node_type.extend(node_type)
+        self.routes_two_steps.extend(routes_two_steps)
+        self.routes_three_steps.extend(routes_three_steps)
+        self.spectral_features.extend(spectral_features)
+        self.switch_positions.extend(switch_positions)
+        self.switch_expansion_true.extend(switch_expansion_true)
+        self.chosen_routes.extend(chosen_routes)
+        self.chosen_placement_true.extend(chosen_placement_true)
+        self.state.extend(state)
         
-        # Returns = advantage + value
-        returns = advantages + values_stacked  # [T, B]
-        
-        # --- Process all timesteps for each batch ---
-        for step in range(T):
-            for batch_index in range(self.batch_size_collect):
-                batch_step = batch[step]
-                
-                # Compute masks inline (used only once)
-                batch_mask = batch_step == batch_index
-                batch_type0_mask = batch_step[node_type[step] == 0] == batch_index
-                
-                # Compute indices for routes
-                num_nodes = batch_mask.sum()
-                indices = th.zeros(batch_step.size(0), dtype=th.long, device=device)
-                indices[batch_mask] = th.arange(num_nodes, dtype=th.long, device=device)
-                
-                # Compute route masks inline
-                routes_two_mask = batch_step[routes_two_steps[step][:, 0, 0]] == batch_index
-                routes_three_mask = batch_step[routes_three_steps[step][:, 0, 0]] == batch_index
-                
-                routes_two_steps_indices_aligned = indices[
-                    routes_two_steps[step][routes_two_mask, :, :]
-                ]
-                routes_three_steps_indices_aligned = indices[
-                    routes_three_steps[step][routes_three_mask, :, :]
-                ]
-                
-                # Handle spectral features
-                spec_feat = spectral_features[step][batch_mask] if spectral_features[step] is not None else None
-                
-                # Handle chosen_placement_true
-                chosen_placement = (
-                    th.atleast_1d(chosen_placement_true[step][batch_type0_mask])
-                    if len(chosen_placement_true) > 0 else None
-                )
-                
-                # Get route indices for chosen_routes (every other element starting at 0)
-                routes_two_every_other = batch_step[routes_two_steps[step][::2, 0, 0]] == batch_index
-                
-                # Push data object
-                data = ReducedGraphData(
-                    adj=adj[step][batch_mask][:, batch_mask],
-                    node_type=node_type[step][batch_mask],
-                    routes_two_steps=routes_two_steps_indices_aligned,
-                    routes_three_steps=routes_three_steps_indices_aligned,
-                    spectral_features=spec_feat,
-                    switch_positions=th.atleast_2d(switch_positions[step][batch_type0_mask]),
-                    switch_expansion_true=th.atleast_1d(switch_expansion_true[step][batch_type0_mask]),
-                    chosen_routes_true=chosen_routes[step][routes_two_every_other],
-                    chosen_placement_true=chosen_placement,
-                    state=th.atleast_1d(state[step][batch_type0_mask]),
-                    last_step_flag=th.tensor(step == T - 1, dtype=th.bool, device=device)
-                )
-                
-                # Store timestep data using vectorized access
-                self.batches.append(data)
-        
-        if self.rewards is None:
-            self.rewards = rewards_stacked.reshape(-1)
-            self.log_probs = log_probs_stacked.reshape(-1)
-            self.values = values_stacked.reshape(-1)
-            self.advantages = advantages.reshape(-1)
-            self.returns = returns.reshape(-1)
+        self.last_step_flag.extend([th.full((self.batch_size_collect,), False, dtype=th.bool, device=device) for _ in range(len(batch))])
+        self.last_step_flag[-1][:] = True
+                                    
+    
+    def collate(self):
+        """
+        Collate all stored lists into unified tensors in-place.
+        """
+        device = self.node_type[0].device
+
+        # --- Compute node offsets ---
+        num_nodes_per_graph = th.tensor([nt.size(0) for nt in self.node_type], device=device)
+        node_offsets = th.cat([
+            th.zeros(1, device=device, dtype=th.long),
+            th.cumsum(num_nodes_per_graph, dim=0)[:-1]
+        ])
+        total_nodes = int(num_nodes_per_graph.sum())
+    
+        # --- Collate adjacency ---
+        rows, cols, vals = [], [], []
+        for i, adj in enumerate(self.adj):
+            r, c, v = adj.coo()
+            offset = node_offsets[i]
+            rows.append(r + offset)
+            cols.append(c + offset)
+            vals.append(v)
+        self.adj = SparseTensor(
+            row=th.cat(rows),
+            col=th.cat(cols),
+            value=th.cat(vals),
+            sparse_sizes=(total_nodes, total_nodes)
+        ).coalesce()
+    
+        # --- Collate tensors with node IDs (routes & batch) ---
+        translated_routes_two = []
+        translated_routes_three = []
+    
+        for i, (r2, r3) in enumerate(zip(self.routes_two_steps, self.routes_three_steps)):
+            offset = node_offsets[i]
+            translated_routes_two.append(r2 + offset)
+            translated_routes_three.append(r3 + offset)
+    
+        self.routes_two_steps = th.cat(translated_routes_two, dim=0)
+        self.routes_three_steps = th.cat(translated_routes_three, dim=0)
+        self.chosen_routes = th.cat(self.chosen_routes, dim=0)
+    
+        # --- Batch tensor with translated node IDs ---
+        translated_batches = []
+        for i, b in enumerate(self.batch):
+            translated_batches.append(b + i*self.batch_size_collect)
+        self.batch = th.cat(translated_batches, dim=0)
+    
+        # --- Collate simple node-wise tensors ---
+        self.node_type = th.cat(self.node_type, dim=0)
+        if self.spectral_features[0] is not None:
+            self.spectral_features = th.cat(self.spectral_features, dim=0)
         else:
-            self.rewards = th.cat((self.rewards, rewards_stacked.reshape(-1)))
-            self.log_probs = th.cat((self.log_probs, log_probs_stacked.reshape(-1)))
-            self.values = th.cat((self.values, values_stacked.reshape(-1)))
-            self.advantages = th.cat((self.advantages, advantages.reshape(-1)))
-            self.returns = th.cat((self.returns, returns.reshape(-1)))
-                
+            self.spectral_features = None
+    
+        self.switch_positions = th.cat(self.switch_positions, dim=0)
+        self.switch_expansion_true = th.cat(self.switch_expansion_true, dim=0)
+        self.chosen_placement_true = th.cat(self.chosen_placement_true, dim=0)
+        self.state = th.cat(self.state, dim=0)
+    
+        # --- Collate RL signals (already 1D) ---
+        self.rewards = th.cat(self.rewards)
+        self.log_probs = th.cat(self.log_probs)
+        self.values = th.cat(self.values)
+        self.advantages = th.cat(self.advantages)
+        self.returns = th.cat(self.returns)
+        self.last_step_flag = th.cat(self.last_step_flag)
+        
     def sample(self):
-        indices = random.sample(range(len(self.batches)), self.batch_size_eval)
-        return (
-            Batch.from_data_list([self.batches[i] for i in indices]),
-            self.values[indices],
-            self.log_probs[indices],
-            self.advantages[indices],
-            self.returns[indices]
-        )
+        """
+        Sample a subset of graphs (batches) from the replay buffer and
+        return a dictionary along with the corresponding RL signals.
+        """
+        device = self.batch.device
+        num_batches = int(self.batch.max().item() + 1)
+    
+        # --- Randomly sample batch indices using torch (not random) ---
+        selected_batches = th.randperm(num_batches, device=device)[: self.batch_size_eval]
+    
+        # --- Node masks ---
+        mask_nodes = th.isin(self.batch, selected_batches)
+        mask_nodes_type0 = mask_nodes[self.node_type == 0]
+    
+        # --- Remap node IDs to contiguous new IDs ---
+        id_remapped = th.full((self.node_type.size(0),), -1, device=device, dtype=th.long)
+        id_remapped[mask_nodes] = th.arange(mask_nodes.sum(), device=device, dtype=th.long)
+    
+        # --- Create contiguous batch IDs for selected graphs ---
+        old_to_new_batch = th.full((num_batches,), -1, device=device, dtype=th.long)
+        old_to_new_batch[selected_batches] = th.arange(len(selected_batches), device=device)
+    
+        # --- Subset and remap tensors ---
+        batch_sub = old_to_new_batch[self.batch[mask_nodes]]
+        node_type_sub = self.node_type[mask_nodes]
+        spectral_sub = self.spectral_features[mask_nodes] if self.spectral_features is not None else None
+        switch_pos_sub = self.switch_positions[mask_nodes_type0]
+        switch_exp_sub = self.switch_expansion_true[mask_nodes_type0]
+        chosen_place_sub = self.chosen_placement_true[mask_nodes_type0]
+        state_sub = self.state[mask_nodes_type0]
+    
+        # Remap routes efficiently (vectorized)
+        routes_mask = th.isin(self.batch[self.routes_two_steps[:, 0, 0]], selected_batches)
+        
+        routes_two_sub = id_remapped[self.routes_two_steps[routes_mask]]
+        routes_three_sub = id_remapped[self.routes_three_steps[routes_mask]]
+        chosen_routes_sub = self.chosen_routes[routes_mask[::2]]
+    
+        # Subgraph adjacency extraction
+        row, col, val = self.adj.coo()
+        adj_mask = mask_nodes[row] & mask_nodes[col]
+        adj_sub = SparseTensor(
+            row=id_remapped[row[adj_mask]],
+            col=id_remapped[col[adj_mask]],
+            value=val[adj_mask],
+            sparse_sizes=(mask_nodes.sum().item(), mask_nodes.sum().item())
+        ).coalesce()
+    
+        # --- RL signals: one scalar per batch ---
+        log_probs_sub = self.log_probs[selected_batches]
+        values_sub = self.values[selected_batches]
+        advantages_sub = self.advantages[selected_batches]
+        returns_sub = self.returns[selected_batches]
+        last_step_sub = self.last_step_flag[selected_batches]
+        
+        # --- Return collated PyG Batch + signals ---
+        return {
+            "batch": batch_sub,
+            "adj": adj_sub,
+            "node_type": node_type_sub,
+            "routes_two_steps": routes_two_sub,
+            "routes_three_steps": routes_three_sub,
+            "spectral_features": spectral_sub,
+            "switch_positions": switch_pos_sub,
+            "switch_expansion_true": switch_exp_sub,
+            "chosen_routes_true": chosen_routes_sub,
+            "chosen_placement_true": chosen_place_sub,
+            "state": state_sub,
+            "last_step_flag": last_step_sub
+        }, values_sub, log_probs_sub, advantages_sub, returns_sub
 
     def clear(self):
-        self.batches = []
-        self.rewards = None
-        self.log_probs = None
-        self.advantages = None
-        self.returns = None
-        self.values = None
-
+        self.__init__(self.batch_size_collect, self.batch_size_eval)
 
 
 class ReducedGraphData(Data):

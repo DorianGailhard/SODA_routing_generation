@@ -192,6 +192,9 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
     ax.set_xlabel('')
     ax.set_ylabel('')
     
+    scale = fig.get_size_inches()[0]  # width in inches
+    ax.set_title(f"{len(switch_nodes)} switches", fontsize=scale * 2)
+    
     plt.tight_layout()
     return fig
 
