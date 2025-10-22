@@ -101,6 +101,7 @@ class BasicCritic(nn.Module):
         edge_index_to_predict,
         batch,
         node_type,
+        route_id,
         init_positions,
         target_positions,
         switch_positions,

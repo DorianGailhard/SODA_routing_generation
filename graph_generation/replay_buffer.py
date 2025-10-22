@@ -9,6 +9,7 @@ class ReplayBuffer:
         self.node_type = []
         self.routes_two_steps = []
         self.routes_three_steps = []
+        self.route_id = []
         self.spectral_features = []
         self.switch_positions = []
         self.switch_expansion_true = []
@@ -33,6 +34,7 @@ class ReplayBuffer:
              node_type,
              routes_two_steps,
              routes_three_steps,
+             route_id,
              spectral_features,
              switch_positions,
              switch_expansion_true,
@@ -84,6 +86,7 @@ class ReplayBuffer:
         self.node_type.extend(node_type)
         self.routes_two_steps.extend(routes_two_steps)
         self.routes_three_steps.extend(routes_three_steps)
+        self.route_id.extend(route_id)
         self.spectral_features.extend(spectral_features)
         self.switch_positions.extend(switch_positions)
         self.switch_expansion_true.extend(switch_expansion_true)
@@ -132,6 +135,7 @@ class ReplayBuffer:
     
         self.routes_two_steps = th.cat(translated_routes_two, dim=0)
         self.routes_three_steps = th.cat(translated_routes_three, dim=0)
+        self.route_id = th.cat(self.route_id, dim=0)
         self.chosen_routes = th.cat(self.chosen_routes, dim=0)
     
         # --- Batch tensor with translated node IDs ---
@@ -168,7 +172,7 @@ class ReplayBuffer:
         device = self.batch.device
         num_batches = int(self.batch.max().item() + 1)
     
-        # --- Randomly sample batch indices using torch (not random) ---
+        # --- Randomly sample batch indices using torch ---
         selected_batches, _ = th.randperm(num_batches, device=device)[: self.batch_size_eval].sort()
     
         # --- Node masks ---
@@ -197,6 +201,7 @@ class ReplayBuffer:
         
         routes_two_sub = id_remapped[self.routes_two_steps[routes_mask]]
         routes_three_sub = id_remapped[self.routes_three_steps[routes_mask]]
+        route_id_sub = self.route_id[mask_nodes]
         chosen_routes_sub = self.chosen_routes[routes_mask[::2]]
     
         # Subgraph adjacency extraction
@@ -223,6 +228,7 @@ class ReplayBuffer:
             "node_type": node_type_sub,
             "routes_two_steps": routes_two_sub,
             "routes_three_steps": routes_three_sub,
+            "route_id": route_id_sub,
             "spectral_features": spectral_sub,
             "switch_positions": switch_pos_sub,
             "switch_expansion_true": switch_exp_sub,

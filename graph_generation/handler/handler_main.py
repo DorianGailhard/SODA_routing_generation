@@ -60,6 +60,7 @@ class Handler:
             edge_index_to_predict=edge_index_to_predict,
             batch=batch["batch"],
             node_type=batch["node_type"],
+            route_id=batch["route_id"],
             init_positions=init_positions,
             target_positions=target_positions,
             switch_positions=batch["switch_positions"],
@@ -73,6 +74,7 @@ class Handler:
                 edge_index_to_predict=edge_index_to_predict,
                 batch=batch["batch"],
                 node_type=batch["node_type"],
+                route_id=batch["route_id"],
                 init_positions=init_positions,
                 target_positions=target_positions,
                 switch_positions=batch["switch_positions"],
@@ -218,6 +220,7 @@ class Handler:
         node_type_each_step = [node_type]
         routes_two_steps_each_step = []
         routes_three_steps_each_step = []
+        route_id_each_step = [route_id]
         spectral_features_each_step = []
         switch_positions_each_step = [switch_positions]
         switch_expansion_true_each_step = []
@@ -252,7 +255,7 @@ class Handler:
                 test=test
             )
                 
-            # Unbatch and append
+            # Append
             batch_each_step.append(batch)
             adj_each_step.append(adj)
             node_type_each_step.append(node_type)
@@ -265,7 +268,8 @@ class Handler:
             value_each_step.append(value)
             state_each_step.append(state)
             routes_two_steps_each_step.append(routes_two_steps)
-            routes_three_steps_each_step.append(routes_three_steps)            
+            routes_three_steps_each_step.append(routes_three_steps)
+            route_id_each_step.append(route_id % offset) # A bit dirty, we reuse the route id used for route construction as a signal for later           
             
             if self.predict_placement:
                 chosen_placement_true_each_step.append(chosen_placement_with_isolated_nodes)
@@ -291,6 +295,7 @@ class Handler:
                      node_type_each_step[:-1],
                      routes_two_steps_each_step,
                      routes_three_steps_each_step,
+                     route_id_each_step[:-1],
                      spectral_features_each_step,
                      switch_positions_each_step[:-1],
                      switch_expansion_true_each_step,
@@ -368,6 +373,7 @@ class Handler:
             edge_index_to_predict=edge_index_to_predict,
             batch=batch,
             node_type=node_type,
+            route_id=route_id % (routing.init_route_id.max().item() + 1),
             init_positions=init_positions,
             target_positions=target_positions,
             switch_positions=switch_positions,
@@ -381,6 +387,7 @@ class Handler:
                 edge_index_to_predict=edge_index_to_predict,
                 batch=batch,
                 node_type=node_type,
+                route_id=route_id % (routing.init_route_id.max().item() + 1),
                 init_positions=init_positions,
                 target_positions=target_positions,
                 switch_positions=switch_positions,

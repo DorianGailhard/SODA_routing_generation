@@ -30,7 +30,7 @@ actor_model:
   emb_features: 32
   hidden_features: 128 
   ppgn_features: 64
-  num_layers: 3
+  num_layers: 5
   dropout: 0.
   
 critic_model:
