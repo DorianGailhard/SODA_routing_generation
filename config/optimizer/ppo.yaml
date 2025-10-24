@@ -2,7 +2,6 @@ name: PPO
 compute_value_function: True
 
 parameters:
-  gamma: 0.99
-  clip_epsilon: 0.2
+  clip_epsilon: 0.3
   value_coef: 0.5
-  entropy_coef: 0.001
+  entropy_coef: 0.01

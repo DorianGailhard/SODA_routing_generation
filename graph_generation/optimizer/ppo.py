@@ -3,17 +3,15 @@ import torch
 from .optimizer import Optimizer
 
 class PPO(Optimizer):
-    def __init__(self, gamma=0.99, clip_epsilon=0.2, value_coef=0.5, entropy_coef=0.002):
+    def __init__(self, clip_epsilon=0.2, value_coef=0.5, entropy_coef=0.002):
         """
         Initialize the PPO agent.
 
         Args:
-        - gamma (float): Discount factor for future rewards.
         - clip_epsilon (float): Clipping epsilon for PPO updates.
         - value_coef (float): Coefficient for the value loss.
         - entropy_coef (float): Coefficient for the entropy bonus.
         """
-        self.gamma = gamma
         self.clip_epsilon = clip_epsilon
         self.value_coef = value_coef
         self.entropy_coef = entropy_coef

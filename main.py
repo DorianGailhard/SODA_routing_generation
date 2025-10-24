@@ -104,7 +104,6 @@ def main(cfg: DictConfig):
         policy_optimizer = gg.optimizer.Reinforce(gamma=cfg.optimizer.parameters.gamma)
     elif cfg.optimizer.name == "PPO":
         policy_optimizer = gg.optimizer.PPO(
-            gamma=cfg.optimizer.parameters.gamma,
             clip_epsilon=cfg.optimizer.parameters.clip_epsilon,
             value_coef=cfg.optimizer.parameters.value_coef,
             entropy_coef=cfg.optimizer.parameters.entropy_coef
