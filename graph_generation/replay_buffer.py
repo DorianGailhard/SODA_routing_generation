@@ -57,11 +57,6 @@ class ReplayBuffer:
 
         T, B = rewards_stacked.shape
         device = rewards_stacked.device
-        
-        # Normalize rewards
-        reward_mean = rewards_stacked.mean()
-        reward_std = rewards_stacked.std() + 1e-8
-        rewards_stacked = (rewards_stacked - reward_mean) / reward_std
 
         # Compute GAEs and rewards
         next_values = th.cat([values_stacked[1:], th.zeros(1, B, device=device)], dim=0)

@@ -547,7 +547,7 @@ class Handler:
         # Once we have the routing / placement, compute reward and probability for the chosen action
         if last_step_flag:
             wirelength, routelength = routing.get_wirelength(adj, node_type, switch_positions, batch)
-            reward = -(wirelength + 0.5*routelength) # Minus sign because we want to minimize the wirelength
+            reward = -(wirelength + 0.5*routelength)/10_000 # Minus sign because we want to minimize the wirelength
         else:
             reward = th.zeros(self.batch_size_collect, dtype=th.float, device=batch.device)
         

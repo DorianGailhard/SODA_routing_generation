@@ -38,7 +38,6 @@ class PPO(Optimizer):
         
         # Normalize advantages and returns
         advantages_normalized = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-        returns_normalized = (returns - returns.mean()) / (returns.std() + 1e-8)
         
         # Ratio of new to old policy probabilities
         ratios = torch.exp(log_probs - old_log_probs)
@@ -53,8 +52,8 @@ class PPO(Optimizer):
         
         # Clipped value loss
         values_clipped = old_values + torch.clamp(values - old_values, -self.clip_epsilon, self.clip_epsilon)
-        value_loss_unclipped = (values - returns_normalized) ** 2
-        value_loss_clipped = (values_clipped - returns_normalized) ** 2
+        value_loss_unclipped = (values - returns) ** 2
+        value_loss_clipped = (values_clipped - returns) ** 2
         value_loss = 0.5 * torch.mean(torch.max(value_loss_unclipped, value_loss_clipped))
         
         total_loss = policy_loss + self.value_coef * value_loss - self.entropy_coef * entropy_loss

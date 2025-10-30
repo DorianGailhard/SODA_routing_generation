@@ -168,9 +168,10 @@ def extract_route_choices(
     # Construct edge selection vector
     edge_selection = th.ones(expanded_edge_index.size(1), device=expanded_edge_index.device)
     idx_predict = edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]
-    edge_selection[idx_predict] = 0
+    edge_selection[idx_predict] = 0 # Replace all edges to predict by 0
+    
     chosen_edge_nums = chosen_edge_index[:, 0] * n + chosen_edge_index[:, 1]
-    edge_selection[edge_id_to_edge_num[chosen_edge_nums]] = 1
+    edge_selection[edge_id_to_edge_num[chosen_edge_nums]] = 1 # And then the chosen ones by 1
 
     return chosen_edge_index, route_selection_pred, route_selection_batch, edge_selection
 

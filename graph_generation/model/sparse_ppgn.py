@@ -31,17 +31,20 @@ class SparsePPGN(Module):
         # Embedding layers
         self.init_pos_layer = Linear(init_in_features, emb_features)
         self.target_pos_layer = Linear(target_in_features, emb_features)
-        self.switch_pos_layer = Linear(switch_in_features, emb_features)
-        self.state_emb = Linear(1, emb_features)
+        
         self.route_id_emb_layer = PositionalEncoding(emb_features, base_freq=1e-4)
+        
+        
+        self.state_condition = Linear(1, 2 * emb_features)
+        self.switch_pos_layer = Linear(switch_in_features, emb_features)
         
         # In layers
         self.init_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.target_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
-        self.switch_in_mlp = MLP(3 * emb_features, [hidden_features, hidden_features])
+        self.switch_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.route_node_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
-        self.edge_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
-        self.edge_to_predict_in_mlp = MLP(3 * emb_features, [hidden_features, hidden_features])
+        self.edge_in_mlp = MLP(4 * emb_features, [hidden_features, hidden_features])
+        self.edge_to_predict_in_mlp = MLP(4 * emb_features, [hidden_features, hidden_features])
 
         # GNN layers
         self.sparse_ppgn_layers = ModuleList(
@@ -71,9 +74,13 @@ class SparsePPGN(Module):
         # Embedding
         init_pos_emb = self.init_pos_layer(init_positions)
         target_pos_emb = self.target_pos_layer(target_positions)
-        switch_pos_emb = self.switch_pos_layer(switch_positions)
-        state_emb = self.state_emb(state)
         
+        #FiLM layer for conditioning on state (-1 for one child, 1 for the other and 0 for unexpanded switches)
+        gamma_beta = self.state_condition(state)
+        gamma, beta = gamma_beta.chunk(2, dim=-1)
+        switch_pos_emb = gamma * self.switch_pos_layer(switch_positions) + beta
+        
+        # Positional encoding for route ids
         route_id_emb = self.route_id_emb_layer(route_id)
         
         # Input
@@ -103,7 +110,6 @@ class SparsePPGN(Module):
         x_switch = [
             switch_pos_emb,
             node_emb[node_type==0],
-            state_emb
         ]
         
         x_switch = th.cat(x_switch, dim=-1)
@@ -126,6 +132,8 @@ class SparsePPGN(Module):
         x_edge = [
             node_emb[edge_index[0]],
             node_emb[edge_index[1]],
+            route_id_emb[edge_index[0]],
+            route_id_emb[edge_index[1]],
         ]
         
         x_edge = th.cat(x_edge, dim=-1)
@@ -166,12 +174,12 @@ class SparsePPGN(Module):
         # Edges to predict
         # Replace edge embedding by a special embedding when the edge needs to be predicted (not very clean, but don't know how to do it else)
         if edge_index_to_predict.size(0) > 0:
-            val, indices = th.max(route_id[edge_index_to_predict], dim=0)
             
             x_edge_to_predict = [
-                route_id_emb[edge_index_to_predict[indices, th.arange(edge_index_to_predict.size(1), device=edge_index_to_predict.device)]],
                 node_emb[edge_index_to_predict[0]],
                 node_emb[edge_index_to_predict[1]],
+                route_id_emb[edge_index_to_predict[0]],
+                route_id_emb[edge_index_to_predict[1]],
             ]
             
             x_edge_to_predict = th.cat(x_edge_to_predict, dim=-1)
