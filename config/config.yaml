@@ -7,15 +7,21 @@ spectral:
   num_features: 0
   
 replay_buffer:
-  collect_interval: 16 # Number of steps between resampling of trajectories
-  n_pass_collect: 8 # Number of times we sample batch_size_collect trajectories (to avoid OOM)
+  kl_limit: 0.03 # When the KL divergence between old policy and new policy is
+  # higher than this threshold, trigger a new collection of trajectories
+
+  collect_interval: 64 # Number of gradient steps between resampling of trajectories
   batch_size_collect: 256 # Batch size when collecting trajectories
+  n_pass_collect: 16 # Number of times we sample batch_size_collect trajectories when collecting (to avoid OOM)
+  
   batch_size_eval: 256 # Batch size when training on the collected samples
+  n_pass_accumulation: 4 # Number of passes for gradient accumulation
+  
 
 training:
   placement: predicted
   depth_episode: 4
-  lr: 1e-4
+  lr: 1e-
   num_steps: 200_000 # infinite
   log_interval: 10
   save_checkpoint: False

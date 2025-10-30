@@ -138,21 +138,33 @@ class Trainer:
 
         # Train
         last_step = False
+        i_collect_buffer = 0
         while not last_step:
             self.step += 1
+            i_collect_buffer += 1
             last_step = self.step >= self.cfg.training.num_steps
             
             # Collect transitions every `collect_interval` steps
-            if self.step % self.cfg.replay_buffer.collect_interval == 0:
+            if i_collect_buffer % self.cfg.replay_buffer.collect_interval == 0:
+                i_collect_buffer = 0
                 start_collecting_time = time()
                 self.replay_buffer.clear()
                 self.collect_trajectory_to_buffer()
                 
                 self.log({"training" : {"collecting_time": time() - start_collecting_time}})
 
+
+
             # Do a training step
             start_update_time = time()
-            log_outputs = self.run_step()
+            log_outputs, new_collection_flag = self.run_step()
+            
+            # if new_collection_flag, trigger a new collection of trajectories
+            if new_collection_flag:
+                print("KL divergence between old and new policy too high, collecting new trajectories.")
+                i_collect_buffer = -1
+            
+            
             
             # Log every `log_interval` steps
             if self.cfg.training.log_interval > 0 and (
@@ -160,6 +172,8 @@ class Trainer:
             ):
                 log_outputs["update_time"] = time() - start_update_time
                 self.log({"training": log_outputs})
+
+
 
             # Generate a batch of routings to test the model
             if self.cfg.validation.interval > 0 and (
@@ -218,19 +232,52 @@ class Trainer:
         self.replay_buffer.collate()
 
     def run_step(self):
-        batch, old_values, old_log_probs, advantages, returns = self.replay_buffer.sample()
-        new_log_probs, new_values, entropy = self.handler.evaluate_sample(self.routing, batch, self.actor_model, self.critic_model, self.sign_net)
+        logs = {}
+        accumulation_steps = self.cfg.replay_buffer.n_pass_accumulation
+        approx_kl = 0.
+    
+        self.optimizer.zero_grad()  # reset grads before accumulation
+    
+        for i in range(accumulation_steps):
+            batch, old_values, old_log_probs, advantages, returns = self.replay_buffer.sample()
+    
+            new_log_probs, new_values, entropy = self.handler.evaluate_sample(
+                self.routing, batch, self.actor_model, self.critic_model, self.sign_net
+            )
+    
+            kwargs = {
+                "old_log_probs": old_log_probs,
+                "values": new_values,
+                "old_values": old_values,
+                "advantages": advantages,
+                "entropy": entropy,
+            }
+    
+            batch_loss, batch_logs = self.policy_optimizer(
+                self.step, returns, new_log_probs, **kwargs
+            )
+    
+            # Normalize loss for gradient accumulation
+            (batch_loss / accumulation_steps).backward()
+    
+            # Accumulate logs (averaged over accumulation steps)
+            for k, v in batch_logs.items():
+                logs[k] = logs.get(k, 0) + v / accumulation_steps
+            
+            # Compute approx kl divergence
+            with th.no_grad():
+                approx_kl += th.mean(old_log_probs - new_log_probs).item() / accumulation_steps
+    
+        # Optimization step after accumulating all gradients
+        self.optimizer.step()
         
-        kwargs = {"old_log_probs": old_log_probs,
-                  "values": new_values,
-                  "old_values": old_values,
-                  "advantages": advantages,
-                  "entropy": entropy
-                 }
-
-        logs = self.policy_optimizer(self.optimizer, returns, new_log_probs, **kwargs)
+        # Add approx kl to logs
+        logs["approx_kl"] = approx_kl
         
-        return logs
+        # Determine if a new batch of trajectories should be collected
+        new_collection_flag = approx_kl >= self.cfg.replay_buffer.kl_limit
+        
+        return logs, new_collection_flag
 
     def run_test(self):
         """Compute metrics on the generated samples and save them."""
