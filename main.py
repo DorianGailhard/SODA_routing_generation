@@ -62,7 +62,7 @@ def main(cfg: DictConfig):
         sign_net = None
 
     if cfg.actor_model.name == "ppgn":
-        actor_model = gg.model.SparsePPGN(
+        actor_model = gg.model.PPGN_actor(
             init_in_features=2,
             target_in_features=2,
             switch_in_features=2,
@@ -79,10 +79,16 @@ def main(cfg: DictConfig):
     
     
     if cfg.optimizer.compute_value_function:
-        if cfg.critic_model.name == "basic":
-            critic_model = gg.model.BasicCritic(
-                node_emb_dim=cfg.critic_model.emb_features,
-                hidden_dim=cfg.critic_model.emb_features,
+        if cfg.critic_model.name == "ppgn":
+            critic_model = gg.model.PPGN_critic(
+                init_in_features=2,
+                target_in_features=2,
+                switch_in_features=2,
+                emb_features=cfg.actor_model.emb_features,
+                hidden_features=cfg.actor_model.hidden_features,
+                ppgn_features=cfg.actor_model.ppgn_features,
+                num_layers=cfg.actor_model.num_layers,
+                dropout=cfg.actor_model.dropout
             )
         else:
             raise ValueError(f"Unknown critic model name: {cfg.critic_model.name}")

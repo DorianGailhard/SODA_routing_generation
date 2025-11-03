@@ -1,16 +1,17 @@
 import torch as th
 from torch.nn import Dropout, Linear, Module, ModuleList
-from torch_geometric.typing import SparseTensor
 from torch_scatter import scatter
+from torch_geometric.nn import global_mean_pool
+from torch_geometric.typing import SparseTensor
 from torch_geometric.nn.encoding import PositionalEncoding
 
 from .mlp import MLP
 
 
-class SparsePPGN(Module):
-    """Our proposed SparsePPGN model.
+class PPGN_critic(Module):
+    """Critic version of SparsePPGN.
 
-    Operates on a sparse graph representation.
+    Outputs a single value per graph.
     """
 
     def __init__(
@@ -18,8 +19,6 @@ class SparsePPGN(Module):
         init_in_features: int,
         target_in_features: int,
         switch_in_features: int,
-        switch_out_features: int,
-        edge_out_features: int,
         emb_features: int,
         hidden_features: int,
         ppgn_features: int,
@@ -27,22 +26,21 @@ class SparsePPGN(Module):
         dropout: float = 0.0,
     ):
         super().__init__()
-        
+
         # Embedding layers
         self.init_pos_layer = Linear(init_in_features, emb_features)
         self.target_pos_layer = Linear(target_in_features, emb_features)
-        
         self.route_id_emb_layer = PositionalEncoding(emb_features, base_freq=1e-4)
-        
-        
         self.state_condition = Linear(1, 2 * emb_features)
         self.switch_pos_layer = Linear(switch_in_features, emb_features)
-        
-        # In layers
+
+        # Input MLPs
         self.init_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.target_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.switch_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.route_node_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
+
+        # Edge embeddings
         self.edge_in_mlp = MLP(4 * emb_features, [hidden_features, hidden_features])
         self.edge_to_predict_in_mlp = MLP(4 * emb_features, [hidden_features, hidden_features])
 
@@ -50,10 +48,9 @@ class SparsePPGN(Module):
         self.sparse_ppgn_layers = ModuleList(
             [SparsePPGNLayer(hidden_features, ppgn_features) for _ in range(num_layers)]
         )
-        
-        # Out layers        
-        self.switch_out_layer = Linear((num_layers + 1) * hidden_features, switch_out_features)
-        self.edge_out_layer = Linear((num_layers + 1) * hidden_features, edge_out_features)
+
+        # Critic output: single scalar per graph
+        self.value_out_layer = Linear((num_layers + 1) * hidden_features, 1)
 
         # Dropout
         self.dropout = Dropout(dropout)
@@ -62,14 +59,14 @@ class SparsePPGN(Module):
         self,
         edge_index,
         edge_index_to_predict,
-        batch,
+        batch,  # batch vector indicating graph membership for each node
         node_type,
         route_id,
         init_positions,
         target_positions,
         switch_positions,
         node_emb,
-        state
+        state,
     ):
         # Embedding
         init_pos_emb = self.init_pos_layer(init_positions)
@@ -188,10 +185,9 @@ class SparsePPGN(Module):
             x_edge_to_predict = self.edge_to_predict_in_mlp(x_edge_to_predict)
             
             x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]] = x_edge_to_predict
-        
-        
-        
-
+            
+            
+            
         rowptr, col = SparseTensor.from_edge_index(
             edge_index_ext, sparse_sizes=(n, n)
         ).csr()[:2]
@@ -225,7 +221,7 @@ class SparsePPGN(Module):
             th.ones(triangle_index.size(1), device=x.device), triangle_index[2], dim=0
         )
         norm_factor = 1.0 / num_messages.sqrt()
-
+            
         skip = [x]
         for layer in self.sparse_ppgn_layers:
             x = layer(x, triangle_index, norm_factor)
@@ -235,42 +231,28 @@ class SparsePPGN(Module):
         x = th.cat(skip, dim=-1)
         x = self.dropout(x)
 
-        # Out layers
-        out_switch = self.switch_out_layer(x[:n][node_type == 0])
-        
-        if edge_index_to_predict.size(0) > 0:
-            out_edge = self.edge_out_layer(x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]])
-        else:
-            out_edge = th.empty((0, 1), device=x.device)
-            
-        return out_switch, out_edge
+        # --- Critic output ---
+        # Apply linear layer then global mean pool to get one value per graph
+        value_per_node = self.value_out_layer(x[:n])
+        value_per_graph = global_mean_pool(value_per_node, batch)  # shape [num_graphs, 1]
+
+        return value_per_graph
 
 
 class SparsePPGNLayer(Module):
     def __init__(self, hidden_features, ppgn_features):
         super().__init__()
-
-        self.mlp1 = MLP(
-            in_features=hidden_features,
-            hidden_features=[hidden_features, ppgn_features],
-        )
-        self.mlp2 = MLP(
-            in_features=hidden_features,
-            hidden_features=[hidden_features, ppgn_features],
-        )
-        self.mlp3 = MLP(
-            in_features=hidden_features + ppgn_features,
-            hidden_features=[hidden_features, hidden_features],
-        )
+        self.mlp1 = MLP(hidden_features, [hidden_features, ppgn_features])
+        self.mlp2 = MLP(hidden_features, [hidden_features, ppgn_features])
+        self.mlp3 = MLP(hidden_features + ppgn_features, [hidden_features, hidden_features])
 
     def forward(self, x, triangle_index, norm_factor):
         m1 = self.mlp1(x)
         m2 = self.mlp2(x)
-
-        m = scatter(
-            m1[triangle_index[0]] * m2[triangle_index[1]], triangle_index[2], dim=0
-        )
-        m = m * norm_factor[:, None]
-
+        if triangle_index is not None:
+            m = scatter(m1[triangle_index[0]] * m2[triangle_index[1]], triangle_index[2], dim=0)
+            m = m * norm_factor[:, None]
+        else:
+            m = th.zeros_like(x)
         x = self.mlp3(th.cat([x, m], dim=-1))
         return x

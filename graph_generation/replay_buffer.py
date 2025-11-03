@@ -2,7 +2,11 @@ import torch as th
 from torch_geometric.typing import SparseTensor
 
 class ReplayBuffer:
-    def __init__(self, batch_size_collect, batch_size_eval):
+    def __init__(self, batch_size_collect, batch_size_eval, gamma=0.99, lambda_=0.95):
+        # Hyperparameters
+        self.gamma = gamma
+        self.lambda_ = lambda_
+        
         # Lists for environment states
         self.batch = []
         self.adj = []
@@ -43,9 +47,7 @@ class ReplayBuffer:
              reward,
              log_prob,
              value,
-             state,
-             gamma=0.99,
-             lambda_=0.95):
+             state):
         """
         Extend the buffer with lists of tensors (no per-sample splitting).
         Compute advantages and returns, then append them as concatenated tensors.
@@ -60,9 +62,9 @@ class ReplayBuffer:
 
         # Compute GAEs and rewards
         next_values = th.cat([values_stacked[1:], th.zeros(1, B, device=device)], dim=0)
-        deltas = rewards_stacked + gamma * next_values - values_stacked
+        deltas = rewards_stacked + self.gamma * next_values - values_stacked
 
-        gl = gamma * lambda_
+        gl = self.gamma * self.lambda_
         powers = gl ** th.arange(T, device=device, dtype=values_stacked.dtype)
         inv_powers = 1.0 / powers
 

@@ -2,8 +2,8 @@ name: PPO
 compute_value_function: True
 
 parameters:
-  clip_epsilon: 0.3
+  clip_epsilon: 0.2
   value_coef: 0.5
-  entropy_coef: 0.005
-  entropy_decay_rate: 0.99999
+  entropy_coef: 0.01
+  entropy_decay_rate: 1 # no decay
   clip_value_loss: True

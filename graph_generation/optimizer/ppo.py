@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 
 from .optimizer import Optimizer
 
@@ -30,6 +31,7 @@ class PPO(Optimizer):
             - old_log_probs (torch.Tensor): Log probs of actions taken (from old policy).
             - values (torch.Tensor): Value predictions from current policy.
             - old_values (torch.Tensor): Value predictions from old policy.
+            - advantages (torch.Tensor): Advantages computed using the old policy.
             - entropy (torch.Tensor): Entropy from current policy.
         """
         old_log_probs = kwargs["old_log_probs"]                   # shape: [batch_size]
@@ -52,26 +54,43 @@ class PPO(Optimizer):
         # Clipped value loss
         if self.clip_value_loss:
             values_clipped = old_values + torch.clamp(values - old_values, -self.clip_epsilon, self.clip_epsilon)
-            value_loss_unclipped = (values - returns) ** 2
+            value_loss_unclipped = F.smooth_l1_loss(values, returns)
             value_loss_clipped = (values_clipped - returns) ** 2
             value_loss = torch.mean(torch.max(value_loss_unclipped, value_loss_clipped))
         else:
-            value_loss = torch.mean((values - returns) ** 2)
+            value_loss = F.smooth_l1_loss(values, returns)
         
         entropy_coef = (self.entropy_coef * self.entropy_decay_rate ** step) # Decay entropy coef
         total_loss = policy_loss + self.value_coef * value_loss - entropy_coef * entropy_loss
 
-        # Additional PPO metrics
+        # --- Diagnostics ---
         with torch.no_grad():
+            # 1. Fraction of updates where ratio was clipped
             clip_fraction = torch.mean((torch.abs(ratios - 1.0) > self.clip_epsilon).float()).item()
-    
+
+            # 2. Value RMSE (same units as reward)
+            value_rmse = torch.sqrt(F.mse_loss(values, returns)).item()
+
+            # 3. Explained variance: 1 - Var(V - R) / Var(R)
+            var_y = torch.var(returns)
+            explained_variance = 1.0 - torch.var(returns - values) / (var_y + 1e-8)
+            explained_variance = explained_variance.item()
+
+            # 4. Advantage normalization diagnostics
+            adv_mean = advantages.mean().item()
+            adv_std = advantages.std().item()
+
+        # --- Return losses and metrics ---
         return total_loss, {
-            "advantages": advantages.mean().item(),
-            "returns": returns.mean().item(),
             "total_loss": total_loss.item(),
             "policy_loss": policy_loss.item(),
             "value_loss": value_loss.item(),
+            "value_rmse": value_rmse,
+            "explained_variance": explained_variance,
+            "advantages_mean": adv_mean,
+            "advantages_std": adv_std,
             "entropy": entropy_loss.item(),
             "clip_fraction": clip_fraction,
             "value_pred_mean": values.mean().item(),
+            "returns_mean": returns.mean().item(),
         }

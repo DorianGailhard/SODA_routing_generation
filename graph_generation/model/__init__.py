@@ -1,3 +1,3 @@
-from .sparse_ppgn import SparsePPGN
-from .basic_critic import BasicCritic
+from .ppgn_actor import PPGN_actor
+from .ppgn_critic import PPGN_critic
 from .sign_net import SignNet

@@ -64,7 +64,12 @@ class Trainer:
         self.optimizer = AdamW(params, cfg.training.lr)
         self.policy_optimizer = policy_optimizer
         
-        self.replay_buffer = ReplayBuffer(cfg.replay_buffer.batch_size_collect, cfg.replay_buffer.batch_size_eval)
+        self.replay_buffer = ReplayBuffer(
+            cfg.replay_buffer.batch_size_collect,
+            cfg.replay_buffer.batch_size_eval,
+            cfg.replay_buffer.gamma,
+            cfg.replay_buffer.lambda_
+        )
         
         self.step = 0
         
@@ -159,7 +164,7 @@ class Trainer:
             start_update_time = time()
             log_outputs, new_collection_flag = self.run_step()
             
-            # if new_collection_flag, trigger a new collection of trajectories
+            # if new_collection_flag = True, trigger a new collection of trajectories
             if new_collection_flag:
                 print("KL divergence between old and new policy too high, collecting new trajectories.")
                 i_collect_buffer = -1
@@ -268,6 +273,18 @@ class Trainer:
             with th.no_grad():
                 approx_kl += th.mean(old_log_probs - new_log_probs).item() / accumulation_steps
     
+    
+        # Clip and compute gradient norms for logging if using actor / critic methods (useful for debugging)
+        max_norm = float('inf') if self.cfg.training.clip_grad_norm == None else self.cfg.training.clip_grad_norm
+        actor_grad_norm = th.nn.utils.clip_grad_norm_(self.actor_model.parameters(), max_norm=max_norm).item()
+        
+        if self.critic_model is not None:
+            logs["actor_grad_norm"] = actor_grad_norm
+            
+            critic_grad_norm = th.nn.utils.clip_grad_norm_(self.critic_model.parameters(), max_norm=max_norm).item()
+            logs["critic_grad_norm"] = critic_grad_norm
+            
+    
         # Optimization step after accumulating all gradients
         self.optimizer.step()
         
@@ -275,7 +292,7 @@ class Trainer:
         logs["approx_kl"] = approx_kl
         
         # Determine if a new batch of trajectories should be collected
-        new_collection_flag = approx_kl >= self.cfg.replay_buffer.kl_limit
+        new_collection_flag = abs(approx_kl) >= self.cfg.replay_buffer.kl_limit
         
         return logs, new_collection_flag
 

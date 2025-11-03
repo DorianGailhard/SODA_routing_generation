@@ -78,7 +78,8 @@ class Handler:
                 init_positions=init_positions,
                 target_positions=target_positions,
                 switch_positions=batch["switch_positions"],
-                node_emb=node_emb
+                node_emb=node_emb,
+                state=batch["state"]
             ).squeeze(1)
         else:
             value = None
@@ -111,6 +112,8 @@ class Handler:
                 two_step_probs.reshape(-1, 2),      # Two possibilites for the same route, with length 2
                 three_step_probs.reshape(-1, 2)     # Same for routes of length 3, thus why the reshape
             ], dim=1)  # Shape: [num_groups, 4]
+            
+            #print(grouped_probs[10:])
             
             grouped_probs = F.softmax(grouped_probs, dim=1) # Normalize probs along 4 possibilities
             
@@ -391,7 +394,8 @@ class Handler:
                 init_positions=init_positions,
                 target_positions=target_positions,
                 switch_positions=switch_positions,
-                node_emb=node_emb
+                node_emb=node_emb,
+                state=state
             ).squeeze(1)
         else:
             value = None

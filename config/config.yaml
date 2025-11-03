@@ -7,6 +7,9 @@ spectral:
   num_features: 0
   
 replay_buffer:
+  gamma: 1.
+  lambda_: 0.95
+
   kl_limit: 0.03 # When the KL divergence between old policy and new policy is
   # higher than this threshold, trigger a new collection of trajectories
 
@@ -21,7 +24,8 @@ replay_buffer:
 training:
   placement: predicted
   depth_episode: 4
-  lr: 1e-
+  lr: 1e-5
+  clip_grad_norm: 0.5 # 'null' if no gradient clip
   num_steps: 200_000 # infinite
   log_interval: 10
   save_checkpoint: False
@@ -40,9 +44,12 @@ actor_model:
   dropout: 0.
   
 critic_model:
-  name: basic
+  name: ppgn
   emb_features: 32
-  hidden_features: 128
+  hidden_features: 128 
+  ppgn_features: 64
+  num_layers: 5
+  dropout: 0.
 
 sign_net:
   hidden_features: 32
