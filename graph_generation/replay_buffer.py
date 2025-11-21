@@ -1,13 +1,15 @@
 import torch as th
 from torch_geometric.typing import SparseTensor
+import math
 
 class ReplayBuffer:
-    def __init__(self, batch_size_collect, batch_size_eval, gamma=0.99, lambda_=0.95):
-        # Hyperparameters
+    def __init__(self, batch_size_collect, batch_size_eval, critic_target, gamma=0.99, lambda_=0.95):
+        # --- Hyperparameters ---
+        self.critic_target = critic_target
         self.gamma = gamma
         self.lambda_ = lambda_
         
-        # Lists for environment states
+        # --- Lists for environment states ---
         self.batch = []
         self.adj = []
         self.node_type = []
@@ -21,7 +23,7 @@ class ReplayBuffer:
         self.chosen_placement_true = []
         self.state = []
         
-        # Scalars/tensors for RL training signals
+        # --- Scalars/tensors for RL training signals ---
         self.rewards = []
         self.log_probs = []
         self.values = []
@@ -31,6 +33,11 @@ class ReplayBuffer:
         
         self.batch_size_collect = batch_size_collect
         self.batch_size_eval = batch_size_eval
+        
+        # --- Running stats for returns/value normalization ---
+        self.returns_mean = 0.0
+        self.returns_var = 1.0
+        self.returns_count = 1e-4  # avoid division by zero
 
     def push(self,
              batch,
@@ -51,27 +58,45 @@ class ReplayBuffer:
         """
         Extend the buffer with lists of tensors (no per-sample splitting).
         Compute advantages and returns, then append them as concatenated tensors.
-        """        
-        # --- Compute GAE (Generalized Advantage Estimation) ---
-        rewards_stacked = th.stack(reward, dim=0)          # [T, B]
-        values_stacked = th.stack(value, dim=0)            # [T, B]
-        log_probs_stacked = th.stack(log_prob, dim=0)      # [T, B]
-
+        """
+        # --- Compute returns and advantages with soft bootstrapping ---
+        # Interpolates between GAE (low variance, biased) and Monte-Carlo (unbiased, high variance)
+        # using coefficient alpha ∈ [0, 1].
+        
+        rewards_stacked = th.stack(reward, dim=0)        # [T, B]
+        values_stacked = th.stack(value, dim=0)          # [T, B]
+        log_probs_stacked = th.stack(log_prob, dim=0)    # [T, B]
+        
         T, B = rewards_stacked.shape
         device = rewards_stacked.device
-
-        # Compute GAEs and rewards
-        next_values = th.cat([values_stacked[1:], th.zeros(1, B, device=device)], dim=0)
-        deltas = rewards_stacked + self.gamma * next_values - values_stacked
-
-        gl = self.gamma * self.lambda_
-        powers = gl ** th.arange(T, device=device, dtype=values_stacked.dtype)
-        inv_powers = 1.0 / powers
-
-        deltas_rev = deltas.flip(0) * inv_powers.unsqueeze(1)
-        gae_rev = th.cumsum(deltas_rev, dim=0)
-        advantages = (gae_rev * powers.unsqueeze(1)).flip(0)
-        returns = advantages + values_stacked
+        
+        # ----- GAE -----
+        if self.critic_target == 'gae':
+            next_values = th.cat([values_stacked[1:], th.zeros(1, B, device=device)], dim=0)
+            deltas = rewards_stacked + self.gamma * next_values - values_stacked
+            
+            gae_discount = self.gamma * self.lambda_
+            discounts = gae_discount ** th.arange(T, device=device, dtype=values_stacked.dtype)
+            
+            advantages = th.flip(
+                th.cumsum(
+                    th.flip(deltas, dims=[0]) / discounts.unsqueeze(1),
+                    dim=0
+                ) * discounts.unsqueeze(1),
+                dims=[0]
+            )
+            
+            returns = advantages + values_stacked
+            
+        elif self.critic_target == 'monte_carlo':
+            # ----- Monte Carlo -----
+            discounts = self.gamma ** th.arange(T, device=device, dtype=rewards_stacked.dtype)
+            
+            returns = th.flip(
+                th.cumsum(th.flip(rewards_stacked * discounts.unsqueeze(1), dims=[0]), dim=0),
+                dims=[0]
+            ) / discounts.unsqueeze(1)
+            advantages = returns - values_stacked
 
         # --- Append training signals ---
         self.rewards.append(rewards_stacked.reshape(-1))
@@ -96,7 +121,9 @@ class ReplayBuffer:
         self.chosen_routes.extend(chosen_routes)
         self.chosen_placement_true.extend(chosen_placement_true)
         self.state.extend(state)
-                                    
+        
+        # --- Update running mean/std for returns ---
+        self.update_running_stats(returns)
     
     def collate(self):
         """
@@ -166,6 +193,11 @@ class ReplayBuffer:
         self.advantages = th.cat(self.advantages)
         self.returns = th.cat(self.returns)
         self.last_step_flag = th.cat(self.last_step_flag)
+        
+        # --- Normalize advantages, returns and values ---
+        self.advantages = (self.advantages - self.advantages.mean()) / (self.advantages.std() + 1e-8)
+        self.returns = (self.returns - self.returns_mean) / (math.sqrt(self.returns_var) + 1e-8)
+
         
     def sample(self):
         """
@@ -240,6 +272,33 @@ class ReplayBuffer:
             "state": state_sub,
             "last_step_flag": last_step_sub
         }, values_sub, log_probs_sub, advantages_sub, returns_sub
+    
+    
+    def update_running_stats(self, x):
+        """
+        Update running mean and variance using Welford's algorithm.
+        x is a tensor of returns (flattened).
+        """
+        x = x.detach().float()
+        batch_count = x.numel()
+        batch_mean = x.mean()
+        batch_var = x.var(unbiased=False)
+    
+        # Combine existing stats with batch stats
+        delta = batch_mean - self.returns_mean
+    
+        new_count = self.returns_count + batch_count
+        new_mean = self.returns_mean + delta * batch_count / new_count
+    
+        m_a = self.returns_var * self.returns_count
+        m_b = batch_var * batch_count
+        M2 = m_a + m_b + delta**2 * self.returns_count * batch_count / new_count
+    
+        new_var = M2 / new_count
+    
+        self.returns_mean = new_mean
+        self.returns_var = new_var
+        self.returns_count = new_count
 
     def clear(self):
-        self.__init__(self.batch_size_collect, self.batch_size_eval)
+        self.__init__(self.batch_size_collect, self.batch_size_eval, self.critic_target, self.gamma, self.lambda_)

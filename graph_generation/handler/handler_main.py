@@ -113,8 +113,6 @@ class Handler:
                 three_step_probs.reshape(-1, 2)     # Same for routes of length 3, thus why the reshape
             ], dim=1)  # Shape: [num_groups, 4]
             
-            #print(grouped_probs[10:])
-            
             grouped_probs = F.softmax(grouped_probs, dim=1) # Normalize probs along 4 possibilities
             
             # Get probs for chosen routes
@@ -154,11 +152,13 @@ class Handler:
         route_means = (route_sums / route_counts).unsqueeze(1)  # [B,1]
         
         # --- placement probs ---
+        children_switches_mask = (batch["state"].squeeze(1) != 0) # Only children of expansion can be moved
+        
         if self.predict_placement:
             placement_batch = batch["batch"][batch["node_type"] == 0]
             placement_sums = th.zeros(self.batch_size_eval, device=switch_positions_probs_selected.device)
-            placement_sums.scatter_add_(0, placement_batch, switch_positions_probs_selected)
-            placement_counts = th.bincount(placement_batch, minlength=self.batch_size_eval).clamp(min=1)
+            placement_sums.scatter_add_(0, placement_batch[children_switches_mask], switch_positions_probs_selected[children_switches_mask])
+            placement_counts = th.bincount(placement_batch[children_switches_mask], minlength=self.batch_size_eval).clamp(min=1)
             placement_means = (placement_sums / placement_counts).unsqueeze(1)  # [B,1]
         else:
             placement_means = th.zeros(self.batch_size_eval, 1, device=switch_probs.device)
@@ -193,8 +193,8 @@ class Handler:
         
         node_type = th.concatenate([routing.init_node_type]*self.batch_size_collect)
 
-        offset = routing.init_route_id.max().item() + 1
-        route_id = th.cat([routing.init_route_id + i * offset for i in range(self.batch_size_collect)])
+        route_id_offset = routing.init_route_id.max().item() + 1
+        route_id = th.cat([routing.init_route_id + i * route_id_offset for i in range(self.batch_size_collect)])
         route_id[node_type != 3] = -1
         
         init_positions = th.concatenate([routing.init_positions]*self.batch_size_collect, dim=0)
@@ -272,13 +272,13 @@ class Handler:
             state_each_step.append(state)
             routes_two_steps_each_step.append(routes_two_steps)
             routes_three_steps_each_step.append(routes_three_steps)
-            route_id_each_step.append(route_id % offset) # A bit dirty, we reuse the route id used for route construction as a signal for later           
+            route_id_each_step.append(route_id % route_id_offset) # A bit dirty, we reuse the route id used for route construction as a signal for later           
             
             if self.predict_placement:
                 chosen_placement_true_each_step.append(chosen_placement_with_isolated_nodes)
             
         if test:
-            adjs, node_types = unbatch_adj(adj, batch, node_type, self.batch_size_collect)
+            adjs, node_types, route_ids = unbatch_adj(adj, batch, node_type, route_id, self.batch_size_collect)
             generated_samples = []
             
             for i in range(len(adjs)):
@@ -286,7 +286,12 @@ class Handler:
                         "floorplan_size": tuple(routing.floorplan_dim),
                         "blockages_positions": routing.blockages_positions.cpu().numpy(),
                         "blockages_dimensions": routing.blockages_dimensions.cpu().numpy(),
-                        "graph": routing.torch_sparse_to_routing(adjs[i], node_types[i], switch_positions[batch[node_type == 0] == i])
+                        "graph": routing.torch_sparse_to_routing(
+                                    adjs[i],
+                                    node_types[i],
+                                    switch_positions[batch[node_type == 0] == i],
+                                    route_ids[i] % route_id_offset
+                                 )
                     }
                 
                 generated_samples.append(sample)
@@ -367,7 +372,7 @@ class Handler:
                                 ], dim=0).t()        
         
         state = th.zeros(node_type.size(0), 1, device=self.device) # Non-expanded switches get state 0
-        state[new_type0[::2], 0] = 1 # One of the children gets 1 and the other - 1
+        state[new_type0[::2], 0] = 1 # One of the children gets 1 and the other -1
         state[new_type0[1::2], 0] = -1 # This is needed otherwise both children have the same input and thus the same output
         state = state[node_type == 0]
         
@@ -528,11 +533,16 @@ class Handler:
         chosen_placement_with_isolated_nodes = chosen_placement
         chosen_placement = chosen_placement[switch_kept]
         
+        state_with_isolated_nodes = state
+        state = state[switch_kept]
+        switch_positions = switch_positions[switch_kept]
         switch_pred = switch_pred[switch_kept]
         route_id = route_id[nodes_kept]
         
         # Get reward
         # get placement (only if it is done using an algorithm, here we ignore isolated nodes)
+        children_switches_mask = (state.squeeze(1) != 0) # Only children of expansion can be moved
+        
         if not self.predict_placement:
             switch_positions = th.cat([ placement(
                     edge_index=th.stack(adj.coo()[:2], dim=0),
@@ -545,13 +555,13 @@ class Handler:
                 ) for i, (adj, node_type) in enumerate(zip(*unbatch_adj(remove_route_nodes(adj, node_type), batch[node_type != 3], node_type[node_type != 3], self.batch_size_collect)))
             ])
         else:
-            switch_positions = routing.placement_positions[chosen_placement]
+            switch_positions[children_switches_mask] = routing.placement_positions[chosen_placement[children_switches_mask]]
             switch_positions_probs = switch_pred[th.arange(switch_pred.size(0), device=switch_pred.device), chosen_placement + 1]
         
         # Once we have the routing / placement, compute reward and probability for the chosen action
         if last_step_flag:
             wirelength, routelength = routing.get_wirelength(adj, node_type, switch_positions, batch)
-            reward = -(wirelength + 0.5*routelength)/10_000 # Minus sign because we want to minimize the wirelength
+            reward = -(wirelength + 0.5*routelength) # Minus sign because we want to minimize the wirelength
         else:
             reward = th.zeros(self.batch_size_collect, dtype=th.float, device=batch.device)
         
@@ -573,8 +583,8 @@ class Handler:
         if self.predict_placement:
             placement_batch = batch[node_type == 0]
             placement_sums = th.zeros(self.batch_size_collect, device=switch_positions_probs.device)
-            placement_sums.scatter_add_(0, placement_batch, switch_positions_probs)
-            placement_counts = th.bincount(placement_batch, minlength=self.batch_size_collect).clamp(min=1)
+            placement_sums.scatter_add_(0, placement_batch[children_switches_mask], switch_positions_probs[children_switches_mask])
+            placement_counts = th.bincount(placement_batch[children_switches_mask], minlength=self.batch_size_collect).clamp(min=1)
             placement_means = (placement_sums / placement_counts).unsqueeze(1)  # [B,1]
         else:
             placement_means = th.zeros(self.batch_size_collect, 1, device=switch_probs.device)
@@ -625,5 +635,5 @@ class Handler:
                  chosen_placement if self.predict_placement else None,
                  chosen_placement_with_isolated_nodes if self.predict_placement else None,
                  spectral_features,
-                 state
+                 state_with_isolated_nodes
                )

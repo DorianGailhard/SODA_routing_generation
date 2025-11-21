@@ -11,17 +11,23 @@ class Routing:
         # Initialize the attributes for the Routing class
         self.device = "cuda" if th.cuda.is_available() else "cpu"
         
-        self.adj, self.node_type, self.switch_positions, self.init_positions, self.target_positions = self.routing_to_torch_sparse(routing["graph"])
-        
-        self.init_adj, self.init_node_type, self.init_route_id = self.get_init_torch_sparse(self.adj, self.node_type)
-        
-        self.blockages_positions = th.stack([th.tensor(block["pos"], device=self.device) for block in routing["blockages"]], dim=0)
-        self.blockages_dimensions = th.stack([th.tensor(block["dim"], device=self.device) for block in routing["blockages"]], dim=0)
-        
         self.floorplan_dim = routing["floorplan_dim"] # (height, width)
+        normalizing_factor = min(list(self.floorplan_dim)) # Used to normalize all the pos
+        self.floorplan_dim = (self.floorplan_dim[0] / normalizing_factor , self.floorplan_dim[1] / normalizing_factor)
+        
+        self.adj, self.node_type, self.switch_positions, self.init_positions, self.target_positions, self.init_target_pairs = self.routing_to_torch_sparse(routing["graph"])
+        
+        self.switch_positions = self.switch_positions / normalizing_factor
+        self.init_positions = self.init_positions / normalizing_factor
+        self.target_positions = self.target_positions / normalizing_factor
+        
+        self.init_adj, self.init_node_type, self.init_route_id = self.get_init_torch_sparse(self.node_type, self.init_target_pairs)
+        
+        self.blockages_positions = th.stack([th.tensor(block["pos"], device=self.device) for block in routing["blockages"]], dim=0) / normalizing_factor
+        self.blockages_dimensions = th.stack([th.tensor(block["dim"], device=self.device) for block in routing["blockages"]], dim=0) / normalizing_factor
         
         self.placement_positions = self.compute_placement_positions()
-
+        
         # Initialize Manhattan distance calculator
         if not positions_predicted_by_model:
             self.manhattan_calculator = ManhattanDistanceCalculator(self.floorplan_dim, self.blockages_positions, self.blockages_dimensions, self.device)
@@ -33,13 +39,20 @@ class Routing:
         node_type_list = []
         positions_list = []
         edge_list = []
+        init_target_pairs = set()
         
-        node_type_str_to_int = {"s": 0, "i" : 1, "t": 2}
+        node_type_str_to_int = {"s": 0, "i": 1, "t": 2}
         
-        # Assign unique indices to nodes
-        for idx, node in enumerate(route_graph.nodes):
+        # Sort nodes by custom priority: type 1 first, then 2, then 0 (useful for get_init and sparse_to_routing)
+        sorted_nodes = sorted(
+            route_graph.nodes,
+            key=lambda n: {1: 0, 2: 1, 0: 2}[node_type_str_to_int[route_graph.nodes[n]["T"]]]
+        )
+        
+        # Assign unique indices based on the sorted order
+        for idx, node in enumerate(sorted_nodes):
             node_mapping[node] = idx
-            node_type_list.append(node_type_str_to_int[route_graph.nodes[node]["T"]])  # Assign type
+            node_type_list.append(node_type_str_to_int[route_graph.nodes[node]["T"]])
             positions_list.append([route_graph.nodes[node]["x"], route_graph.nodes[node]["y"]])
         
         # Process edges and create route nodes
@@ -54,11 +67,8 @@ class Routing:
                 edge_list.append((node_mapping[u], route_idx)) # switch -> route node
                 edge_list.append((route_idx, node_mapping[v])) # route node -> other switch
                 
-                edge_list.append((node_mapping[route[0]], route_idx)) # init -> route node
-                edge_list.append((route_idx, node_mapping[route[0]])) # route node -> init
-                
-                edge_list.append((node_mapping[route[1]], route_idx)) # target -> route node
-                edge_list.append((route_idx, node_mapping[route[1]])) # route node -> target
+                # Keep track of all (init, target) pairs that need to communicate
+                init_target_pairs.add((node_mapping[route[0]], node_mapping[route[1]]))
                 
         # Convert edge list to tensors
         edge_index = th.tensor(edge_list, dtype=th.long, device=self.device).t()
@@ -80,10 +90,10 @@ class Routing:
         
         node_type_no_3 = node_type[node_type != 3]
         
-        return adjacency_matrix, node_type, positions[node_type_no_3 == 0], positions[node_type_no_3 == 1], positions[node_type_no_3 == 2]
+        return adjacency_matrix, node_type, positions[node_type_no_3 == 0], positions[node_type_no_3 == 1], positions[node_type_no_3 == 2], list(init_target_pairs)
     
     
-    def torch_sparse_to_routing(self, adj_matrix, node_type, positions_switches):
+    def torch_sparse_to_routing(self, adj_matrix, node_type, positions_switches, route_id):
         routing = nx.DiGraph()
         
         # Get positions
@@ -94,7 +104,6 @@ class Routing:
         
         # Create nodes
         type_for_label = {0: "switch", 1: "init", 2: "target"}
-        
         node_indices = th.where(node_type != 3)[0]
         node_attrs = {
             i.item(): {
@@ -117,41 +126,17 @@ class Routing:
         for route_node in route_nodes:
             route_node = route_node.item()
             
-            neighbors_in = row[col == route_node]
-            neighbors_out = col[row == route_node]
-            
-            switch_in = neighbors_in[node_type[neighbors_in] == 0]
-            switch_out = neighbors_out[node_type[neighbors_out] == 0]
-            
-            # Find how to collapse the route node
-            if len(switch_in) == 1 and len(switch_out) == 1: # switch -> switch
-                u, v = switch_in[0].item(), switch_out[0].item()
-                route = (
-                    row[(col == route_node) & (node_type[row] == 1)][0].item(),
-                    col[(row == route_node) & (node_type[col] == 2)][0].item()
-                )
-            elif len(switch_in) == 1 and len(switch_out) == 0: # switch -> target
-                u, v = switch_in[0].item(), neighbors_out[node_type[neighbors_out] == 2].item()
-                route = (
-                    row[(col == route_node) & (node_type[row] == 1)][0].item(),
-                    v
-                )
-            elif len(switch_in) == 0 and len(switch_out) == 1: # init -> switch
-                u, v = neighbors_in[node_type[neighbors_in] == 1].item(), switch_out[0].item()
-                route = (
-                    u,
-                    col[(row == route_node) & (node_type[col] == 2)][0].item()
-                )
-            elif len(switch_in) == 0 and len(switch_out) == 0: # init -> target
-                u, v = neighbors_in[node_type[neighbors_in] == 1].item(), neighbors_out[node_type[neighbors_out] == 2].item()
-                route = (
-                    u,
-                    v
-                )
+            neighbor_in = row[col == route_node][0].item()
+            neighbor_out = col[row == route_node][0].item()
             
             # Update processed routes
-            key = (u, v)
-            processed_routes.setdefault(key, []).append(route)
+            edge = (neighbor_in, neighbor_out) # edge in the graph with collapsed route nodes
+            
+            route_idx = route_id[route_node]
+            init, target = self.init_target_pairs[route_idx] # (init, target) couple represented by the route node
+            route = (node_attrs[init]["label"], node_attrs[target]["label"])
+            
+            processed_routes.setdefault(edge, []).append(route)
         
         # Add edges
         for (u, v), routes in processed_routes.items():
@@ -160,75 +145,36 @@ class Routing:
         return routing
     
     
-    def get_init_torch_sparse(self, adj, node_type):
-        row, col, _ = adj.coo()
-        init_target_pairs = set()
-        
-        # Get all route nodes (type=3)
-        route_nodes = th.where(node_type == 3)[0]
-        
-        for r in route_nodes:
-            # Get all neighbors of this route node
-            neighbors = col[row == r]  # Outgoing edges from route node `r`
-            
-            # Extract the initiator(s) and target(s)
-            initiators = neighbors[node_type[neighbors] == 1]
-            targets = neighbors[node_type[neighbors] == 2]
-            
-            init_target_pairs.add((initiators[0].item(), targets[0].item()))
-            
+    def get_init_torch_sparse(self, node_type, init_target_pairs):
         # Now build the sparse adjacency matrix
         row_list = []
         col_list = []
         
-        shift_index = (node_type == 0).sum() - 1 # How much is it necessary to shift the indices for initiators and targets
-        
-        node_type = th.tensor([0] + [1]*(node_type == 1).sum() + [2]*(node_type == 2).sum() + [3]*(2 * len(init_target_pairs)), device=self.device)
+        node_type = th.tensor([1]*(node_type == 1).sum() + [2]*(node_type == 2).sum() + [0] + [3]*(2 * len(init_target_pairs)), device=self.device)
         route_id = -th.ones_like(node_type)
         n_nodes = len(node_type)
+        n_init_target = (node_type == 1).sum() + (node_type == 2).sum()
         
         for i, (init, target) in enumerate(init_target_pairs):
             # route id
             route_id[n_nodes-1 - 2*i] = i
             route_id[n_nodes-1 - 2*i - 1] = i
             
-            # init <-> left route node
-            row_list.append(init - shift_index)
+            # init -> left route node
+            row_list.append(init)
             col_list.append(n_nodes-1 - 2*i) # n_nodes-1 because indices start at 0
-            
-            row_list.append(n_nodes-1 - 2*i)
-            col_list.append(init - shift_index)
-            
-            # left route node <-> target
-            row_list.append(target - shift_index)
-            col_list.append(n_nodes-1 - 2*i)
-            
-            row_list.append(n_nodes-1 - 2*i)
-            col_list.append(target - shift_index)
-            
             
             # left route node -> switch
             row_list.append(n_nodes-1 - 2*i)
-            col_list.append(0)
+            col_list.append(n_init_target)
             
             # switch -> right route node
-            row_list.append(0)
+            row_list.append(n_init_target)
             col_list.append(n_nodes-1 - 2*i - 1)
             
-            
-            # right route node <-> init
+            # right route node -> target
             row_list.append(n_nodes-1 - 2*i - 1)
-            col_list.append(init - shift_index)
-            
-            row_list.append(init - shift_index)
-            col_list.append(n_nodes-1 - 2*i - 1)
-            
-            # right route node <-> target
-            row_list.append(n_nodes-1 - 2*i - 1)
-            col_list.append(target - shift_index)
-            
-            row_list.append(target - shift_index)
-            col_list.append(n_nodes-1 - 2*i - 1)
+            col_list.append(target)
             
         
         adj = SparseTensor(

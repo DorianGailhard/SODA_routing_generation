@@ -2,4 +2,4 @@ name: REINFORCE
 compute_value_function: False
 
 parameters:
-  gamma: 0.99
+  gamma: 1.

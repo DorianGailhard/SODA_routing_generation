@@ -51,6 +51,7 @@ class PPGN_critic(Module):
 
         # Critic output: single scalar per graph
         self.value_out_layer = Linear((num_layers + 1) * hidden_features, 1)
+        self.value_head = MLP(2 * hidden_features * (num_layers + 1), [256, 128], 1)
 
         # Dropout
         self.dropout = Dropout(dropout)
@@ -231,10 +232,16 @@ class PPGN_critic(Module):
         x = th.cat(skip, dim=-1)
         x = self.dropout(x)
 
-        # --- Critic output ---
-        # Apply linear layer then global mean pool to get one value per graph
-        value_per_node = self.value_out_layer(x[:n])
-        value_per_graph = global_mean_pool(value_per_node, batch)  # shape [num_graphs, 1]
+        # --- Critic output modification ---
+
+        # value_per_node: [n, D]
+        global_emb = global_mean_pool(x[:n], batch)                 # [G, D]
+        switch_mask = (node_type == 0)
+        switch_emb = global_mean_pool(x[:n][switch_mask], batch[switch_mask])  # [G, D]
+        
+        # Concatenate them and run through a richer MLP head
+        graph_repr = th.cat([global_emb, switch_emb], dim=-1)
+        value_per_graph = self.value_head(graph_repr)
 
         return value_per_graph
 

@@ -28,9 +28,9 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
     floorplan_width, floorplan_height = floorplan_size
     aspect_ratio = floorplan_width / floorplan_height
     if aspect_ratio >= 1:
-        figsize = (30, 30 / aspect_ratio)
+        figsize = (20, 20 / aspect_ratio)
     else:
-        figsize = (30 * aspect_ratio, 30)
+        figsize = (20 * aspect_ratio, 20)
     
     # Create figure and axis
     fig, ax = plt.subplots(figsize=figsize)

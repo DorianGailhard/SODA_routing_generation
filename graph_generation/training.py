@@ -53,6 +53,7 @@ class Trainer:
         self.output_dir = Path(HydraConfig.get().runtime.output_dir)
         
         
+        # Optimizer
         params = list(self.actor_model.parameters())
         
         if sign_net is not None:
@@ -64,9 +65,14 @@ class Trainer:
         self.optimizer = AdamW(params, cfg.training.lr)
         self.policy_optimizer = policy_optimizer
         
+        # Replay buffer
+        if not cfg.replay_buffer.critic_target in ['gae', 'monte_carlo']:
+            raise ValueError("Unknown critic target : {cfg.replay_buffer.critic_target}")
+            
         self.replay_buffer = ReplayBuffer(
             cfg.replay_buffer.batch_size_collect,
             cfg.replay_buffer.batch_size_eval,
+            cfg.replay_buffer.critic_target,
             cfg.replay_buffer.gamma,
             cfg.replay_buffer.lambda_
         )
@@ -88,8 +94,12 @@ class Trainer:
                 name=cfg.name,
             )
             
-        num_parameters = sum(p.numel() for p in actor_model.parameters())
-        print(f"Total number of model parameters: {num_parameters / 1e6} Million")
+        num_actor_parameters = sum(p.numel() for p in actor_model.parameters())
+        if critic_model is not None:
+            num_critic_parameters = sum(p.numel() for p in critic_model.parameters())
+            print(f"Total number of model parameters: actor ({num_actor_parameters / 1e6} Million) ; critic ({num_critic_parameters / 1e6} Million)")
+        else:  
+            print(f"Total number of model parameters: {num_actor_parameters / 1e6} Million")
         
     def resume_from_checkpoint(self, resume):
         checkpoint_dir = self.output_dir / "checkpoints"

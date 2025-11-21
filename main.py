@@ -1,3 +1,4 @@
+import os
 import pickle
 import random
 from pathlib import Path
@@ -12,6 +13,9 @@ import graph_generation as gg
 
 @hydra.main(config_path="config", config_name="config", version_base="1.3")
 def main(cfg: DictConfig):
+    if cfg.debugging:
+        os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
+        
     # Fix random seeds
     seed = 1
     random.seed(seed)
@@ -90,6 +94,16 @@ def main(cfg: DictConfig):
                 num_layers=cfg.actor_model.num_layers,
                 dropout=cfg.actor_model.dropout
             )
+        elif cfg.critic_model.name == "google":
+            critic_model = gg.model.GRLCritic(
+                init_in_features=2,
+                target_in_features=2,
+                switch_in_features=2,
+                emb_features=cfg.actor_model.emb_features,
+                hidden_features=cfg.actor_model.hidden_features,
+                num_gnn_layers=cfg.actor_model.num_layers,
+                dropout=cfg.actor_model.dropout
+            )
         else:
             raise ValueError(f"Unknown critic model name: {cfg.critic_model.name}")
     else:
@@ -114,7 +128,8 @@ def main(cfg: DictConfig):
             value_coef=cfg.optimizer.parameters.value_coef,
             entropy_coef=cfg.optimizer.parameters.entropy_coef,
             clip_value_loss=cfg.optimizer.parameters.clip_value_loss,
-            entropy_decay_rate=cfg.optimizer.parameters.entropy_decay_rate
+            entropy_decay_rate=cfg.optimizer.parameters.entropy_decay_rate,
+            warm_up_n=cfg.optimizer.parameters.warm_up_n
         )
     else:
         raise ValueError(f"Unknown policy optimizer name: {cfg.optimizer.name}")

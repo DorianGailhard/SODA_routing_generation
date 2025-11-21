@@ -4,7 +4,7 @@ import torch.nn.functional as F
 from .optimizer import Optimizer
 
 class PPO(Optimizer):
-    def __init__(self, clip_epsilon=0.2, value_coef=0.5, entropy_coef=0.002, clip_value_loss=True, entropy_decay_rate=0.9999):
+    def __init__(self, clip_epsilon=0.2, value_coef=0.5, entropy_coef=0.002, clip_value_loss=True, entropy_decay_rate=0.9999, warm_up_n=3_000):
         """
         Initialize the PPO agent.
 
@@ -12,12 +12,16 @@ class PPO(Optimizer):
         - clip_epsilon (float): Clipping epsilon for PPO updates.
         - value_coef (float): Coefficient for the value loss.
         - entropy_coef (float): Coefficient for the entropy bonus.
+        - clip_value_loss (bool): Use the clipped loss for value.
+        - entropy_decay_rate (float): Coefficient in the exponential entropy coef decay.
+        - warm_up_n (int): Number of steps during which the actor model is frozen and only critic is trained.
         """
         self.clip_epsilon = clip_epsilon
         self.value_coef = value_coef
         self.entropy_coef = entropy_coef
         self.clip_value_loss = clip_value_loss
         self.entropy_decay_rate = entropy_decay_rate
+        self.warm_up_n = warm_up_n
 
     def __call__(self, step, returns, log_probs, **kwargs):
         """
@@ -49,6 +53,8 @@ class PPO(Optimizer):
         
         # Losses
         policy_loss = -torch.mean(torch.min(surr1, surr2))
+        
+        entropy_coef = (self.entropy_coef * self.entropy_decay_rate ** step) # Decay entropy coef
         entropy_loss = entropy.mean()
         
         # Clipped value loss
@@ -60,8 +66,12 @@ class PPO(Optimizer):
         else:
             value_loss = F.smooth_l1_loss(values, returns)
         
-        entropy_coef = (self.entropy_coef * self.entropy_decay_rate ** step) # Decay entropy coef
-        total_loss = policy_loss + self.value_coef * value_loss - entropy_coef * entropy_loss
+        # If outside warm up regime, train everything
+        if step > self.warm_up_n:
+            total_loss = policy_loss + self.value_coef * value_loss - entropy_coef * entropy_loss
+        else:
+        # Else train only the critic
+            total_loss = value_loss
 
         # --- Diagnostics ---
         with torch.no_grad():
@@ -92,5 +102,7 @@ class PPO(Optimizer):
             "entropy": entropy_loss.item(),
             "clip_fraction": clip_fraction,
             "value_pred_mean": values.mean().item(),
+            "value_pred_std": values.std().item(),
             "returns_mean": returns.mean().item(),
+            "returns_std": returns.std().item(),
         }

@@ -173,7 +173,7 @@ class PPGN_actor(Module):
         
         # Edges to predict
         # Replace edge embedding by a special embedding when the edge needs to be predicted (not very clean, but don't know how to do it else)
-        if edge_index_to_predict.size(0) > 0:
+        if edge_index_to_predict.size(1) > 0:
             
             x_edge_to_predict = [
                 node_emb[edge_index_to_predict[0]],
@@ -238,7 +238,7 @@ class PPGN_actor(Module):
         # Out layers
         out_switch = self.switch_out_layer(x[:n][node_type == 0])
         
-        if edge_index_to_predict.size(0) > 0:
+        if edge_index_to_predict.size(1) > 0:
             out_edge = self.edge_out_layer(x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]])
         else:
             out_edge = th.empty((0, 1), device=x.device)

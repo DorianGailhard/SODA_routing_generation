@@ -27,10 +27,12 @@ def block_diag_sparse(tensor_list):
 
     return SparseTensor(row=row, col=col, value=val, sparse_sizes=(total_rows, total_cols))
 
-def unbatch_adj(adj, batch, node_type, batch_size) -> tuple:
+def unbatch_adj(adj, batch, node_type, route_id, batch_size) -> tuple:
     """Subdivide the block diagonal adjacency matrix into one adjacecy matrix for each sample."""
-    return [ adj[ batch == i, :][:, batch == i ]
-    for i in range(batch_size) ], [ node_type[batch == i] for i in range(batch_size) ]
+    return ( [ adj[ batch == i, :][:, batch == i ] for i in range(batch_size) ],
+             [ node_type[batch == i] for i in range(batch_size) ],
+             [ route_id[batch == i] for i in range(batch_size) ] )
+
 
 def remove_route_nodes(adj: SparseTensor, node_type: th.Tensor) -> SparseTensor:
     """Reconstruct the "physical" graph by removing the logical route nodes from it."""

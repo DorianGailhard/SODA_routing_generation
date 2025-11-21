@@ -99,30 +99,21 @@ def get_expanded_adj(
             # Step 7: Create connections for new nodes
             # For B
             row, col, _ = adj_expanded[:, nodes_to_duplicate].coo()
-            mask = (node_type[row] != 0)
-            B_row = row[mask] # Filter to keep only connections to init and target
-            B_col = new_node_indices[col[mask]]
-            
-            # Now connect to the two children of each expansion  
+            mask = (node_type[row] != 0) 
             mask = (node_type[row] == 0)
             children_id = row[mask] # Filter to keep only connections to children of expanded clusters
                                     # (necessarily before the route node as we selected forward edges)
             route_node_id = new_node_indices[col[mask]]
             
             # Concatenate results to B_row and B_col
-            B_row = th.cat([B_row, children_id])
-            B_col = th.cat([B_col, route_node_id])
+            B_row = children_id
+            B_col = route_node_id
             
             # For C
             row, col, _ = adj_expanded[nodes_to_duplicate, :].coo()
             mask = (node_type[col] != 0)
-            C_col = col[mask] # Filter to keep only connections to init and target
-            C_row = new_node_indices[row[mask]]
-            
-            # Now connect to the two children of each expansion
-            # Indices already computed for B, we put edges in both directions
-            C_row = th.cat([C_row, route_node_id])
-            C_col = th.cat([C_col, children_id])
+            C_row = route_node_id
+            C_col = children_id
             
             
             # Combine A, B, and C into the expanded adjacency matrix
