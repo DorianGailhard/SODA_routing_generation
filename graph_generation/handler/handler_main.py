@@ -136,47 +136,41 @@ class Handler:
             entropy = entropy.scatter_add_(0, batch["batch"][batch["node_type"] == 0], compute_entropy(switch_positions_probs))
             switch_positions_probs_selected = switch_positions_probs[th.arange(switch_positions_probs.size(0), dtype=th.long, device=switch_pred.device), batch["chosen_placement_true"]]
 
-        # Compute probs
-        # --- switch probs ---
-        # For each element in batch: if not last_step_flag[b], use switch_probs[b]; else 0        
-        switch_probs = th.where(
-            batch["last_step_flag"].unsqueeze(1),
-            th.zeros_like(switch_probs).unsqueeze(1),
-            switch_probs.unsqueeze(1)
+        # Compute log probs
+        # --- switch log probs ---
+        # For each element in batch: if not last_step_flag[b], use log(switch_probs[b]); else 0        
+        switch_log_prob = th.where(
+            batch["last_step_flag"],
+            th.zeros_like(switch_probs),
+            th.log(switch_probs)
         )  # [B,1]
         
-        # --- route selection probs ---
-        route_sums = th.zeros(self.batch_size_eval, device=route_selection_probs.device)
-        route_sums.scatter_add_(0, route_selection_batch, route_selection_probs)
-        route_counts = th.bincount(route_selection_batch, minlength=self.batch_size_eval).clamp(min=1)
-        route_means = (route_sums / route_counts).unsqueeze(1)  # [B,1]
+        # --- route selection log probs ---
+        route_log_prob = th.zeros(self.batch_size_eval, device=route_selection_probs.device)
+        route_log_prob.scatter_add_(0, route_selection_batch, th.log(route_selection_probs))
         
-        # --- placement probs ---
+        # --- placement log probs ---
         children_switches_mask = (batch["state"].squeeze(1) != 0) # Only children of expansion can be moved
         
         if self.predict_placement:
             placement_batch = batch["batch"][batch["node_type"] == 0]
-            placement_sums = th.zeros(self.batch_size_eval, device=switch_positions_probs_selected.device)
-            placement_sums.scatter_add_(0, placement_batch[children_switches_mask], switch_positions_probs_selected[children_switches_mask])
-            placement_counts = th.bincount(placement_batch[children_switches_mask], minlength=self.batch_size_eval).clamp(min=1)
-            placement_means = (placement_sums / placement_counts).unsqueeze(1)  # [B,1]
+            placement_log_prob = th.zeros(self.batch_size_eval, device=switch_positions_probs_selected.device)
+            placement_log_prob.scatter_add_(0, placement_batch[children_switches_mask], th.log(switch_positions_probs_selected[children_switches_mask]))
         else:
-            placement_means = th.zeros(self.batch_size_eval, 1, device=switch_probs.device)
+            placement_log_prob = th.zeros(self.batch_size_eval, device=switch_probs.device)
         
         # --- stack all three components ---
-        all_means = th.cat([switch_probs, route_means, placement_means], dim=1)  # [B,3]
+        all_log_probs = th.stack([switch_log_prob, route_log_prob, placement_log_prob], dim=1)  # [B,3]
         
         # --- build per-sample mask ---
         # mask shape: [B,3]
-        mask = th.ones(self.batch_size_eval, 3, device=all_means.device)
+        mask = th.ones(self.batch_size_eval, 3, device=self.device)
         mask[:, 0] = (~batch["last_step_flag"]).float()  # ignore switch for samples where last_step_flag == True
         if not self.predict_placement:
             mask[:, 2] = 0  # ignore placement if not predicted globally
         
-        # --- apply mask and average ---
-        counts = mask.sum(dim=1, keepdim=True).clamp(min=1)
-        prob = (all_means * mask).sum(dim=1) / counts.squeeze(1)  # [B]
-        log_prob = th.log(prob)
+        # --- apply mask and compute log prob ---
+        log_prob = (all_log_probs * mask).sum(dim=1)  # [B]
         
         return log_prob, value, entropy
 
@@ -557,6 +551,7 @@ class Handler:
         else:
             switch_positions[children_switches_mask] = routing.placement_positions[chosen_placement[children_switches_mask]]
             switch_positions_probs = switch_pred[th.arange(switch_pred.size(0), device=switch_pred.device), chosen_placement + 1]
+            
         
         # Once we have the routing / placement, compute reward and probability for the chosen action
         if last_step_flag:
@@ -565,45 +560,38 @@ class Handler:
         else:
             reward = th.zeros(self.batch_size_collect, dtype=th.float, device=batch.device)
         
-        # Compute probs
-        # --- switch probs ---
+        # Compute log probs
+        # --- switch log probs ---
         if not last_step_flag:
-            # mean per batch
-            switch_probs = switch_probs.unsqueeze(1)
+            switch_log_prob = th.log(switch_probs)
         else:
-            switch_probs = th.zeros(self.batch_size_collect, 1, device=switch_probs.device)
+            switch_log_prob = th.zeros(self.batch_size_collect, device=switch_probs.device)
         
-        # --- route selection probs ---
-        route_sums = th.zeros(self.batch_size_collect, device=route_selection_probs.device)
-        route_sums.scatter_add_(0, route_selection_batch, route_selection_probs)
-        route_counts = th.bincount(route_selection_batch, minlength=self.batch_size_collect).clamp(min=1)
-        route_means = (route_sums / route_counts).unsqueeze(1)  # [B,1]
+        # --- route selection log probs ---
+        route_log_prob = th.zeros(self.batch_size_collect, device=route_selection_probs.device)
+        route_log_prob.scatter_add_(0, route_selection_batch, th.log(route_selection_probs))
         
-        # --- placement probs ---
+        # --- placement log probs ---
         if self.predict_placement:
             placement_batch = batch[node_type == 0]
-            placement_sums = th.zeros(self.batch_size_collect, device=switch_positions_probs.device)
-            placement_sums.scatter_add_(0, placement_batch[children_switches_mask], switch_positions_probs[children_switches_mask])
-            placement_counts = th.bincount(placement_batch[children_switches_mask], minlength=self.batch_size_collect).clamp(min=1)
-            placement_means = (placement_sums / placement_counts).unsqueeze(1)  # [B,1]
+            placement_log_prob = th.zeros(self.batch_size_collect, device=self.device)
+            placement_log_prob.scatter_add_(0, placement_batch[children_switches_mask], th.log(switch_positions_probs[children_switches_mask]))
         else:
-            placement_means = th.zeros(self.batch_size_collect, 1, device=switch_probs.device)
+            placement_log_prob = th.zeros(self.batch_size_collect, device=switch_probs.device)
         
         # --- stack all three components ---
-        all_means = th.cat([switch_probs, route_means, placement_means], dim=1)  # [B,3]
+        all_log_probs = th.stack([switch_log_prob, route_log_prob, placement_log_prob], dim=1)  # [B,3]
         
         # --- build a mask to ignore components when flags are off ---
-        mask = th.ones(3, device=all_means.device)
+        mask = th.ones(3, device=self.device)
         if last_step_flag:
             mask[0] = 0  # ignore switch
         if not self.predict_placement:
             mask[2] = 0  # ignore placement
         
-        # --- apply mask and average ---
-        counts = mask.sum().clamp(min=1)
-        prob = (all_means * mask).sum(dim=1) / counts  # [B]
-        # = mean(switch_expansion, mean(selection_route1, selection_route2, ...), mean(placement1, placement2, ...))
-        log_prob = th.log(prob)
+        # --- apply mask and compute log prob ---
+        log_prob = (all_log_probs * mask).sum(dim=1)  # [B]
+        # = log( product(switch_expansion, selection_route1, selection_route2, ..., placement1, placement2, ...) )
         
         # Construct the new routing for next step
         # Expand the chosen node

@@ -74,7 +74,8 @@ class Trainer:
             cfg.replay_buffer.batch_size_eval,
             cfg.replay_buffer.critic_target,
             cfg.replay_buffer.gamma,
-            cfg.replay_buffer.lambda_
+            cfg.replay_buffer.lambda_,
+            cfg.replay_buffer.normalize_advantages
         )
         
         self.step = 0
