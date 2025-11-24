@@ -67,11 +67,13 @@ class PPO(Optimizer):
             value_loss = F.smooth_l1_loss(values, returns)
         
         # If outside warm up regime, train everything
-        if step > self.warm_up_n:
-            total_loss = policy_loss + self.value_coef * value_loss - entropy_coef * entropy_loss
+        if step >= self.warm_up_n:
+            total_loss = self.value_coef * value_loss + policy_loss - entropy_coef * entropy_loss
+            total_loss_value = total_loss.item()
         else:
         # Else train only the critic
-            total_loss = value_loss
+            total_loss = self.value_coef * value_loss + 0.0 * (policy_loss - entropy_coef * entropy_loss) # * 0.0 to force gradient flow (needed for multi-gpu)
+            total_loss_value = (self.value_coef * value_loss + policy_loss - entropy_coef * entropy_loss).item()
 
         # --- Diagnostics ---
         with torch.no_grad():
@@ -92,7 +94,7 @@ class PPO(Optimizer):
 
         # --- Return losses and metrics ---
         return total_loss, {
-            "total_loss": total_loss.item(),
+            "total_loss": total_loss_value,
             "policy_loss": policy_loss.item(),
             "value_loss": value_loss.item(),
             "value_rmse": value_rmse,

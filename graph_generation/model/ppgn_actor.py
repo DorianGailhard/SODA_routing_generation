@@ -173,22 +173,20 @@ class PPGN_actor(Module):
         
         # Edges to predict
         # Replace edge embedding by a special embedding when the edge needs to be predicted (not very clean, but don't know how to do it else)
-        if edge_index_to_predict.size(1) > 0:
-            
-            x_edge_to_predict = [
-                node_emb[edge_index_to_predict[0]],
-                node_emb[edge_index_to_predict[1]],
-                route_id_emb[edge_index_to_predict[0]],
-                route_id_emb[edge_index_to_predict[1]],
-            ]
-            
-            x_edge_to_predict = th.cat(x_edge_to_predict, dim=-1)
-                    
-            x_edge_to_predict = self.dropout(x_edge_to_predict)
-            x_edge_to_predict = self.edge_to_predict_in_mlp(x_edge_to_predict)
-            
-            x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]] = x_edge_to_predict
+        x_edge_to_predict = [
+            node_emb[edge_index_to_predict[0]],
+            node_emb[edge_index_to_predict[1]],
+            route_id_emb[edge_index_to_predict[0]],
+            route_id_emb[edge_index_to_predict[1]],
+        ]
         
+        x_edge_to_predict = th.cat(x_edge_to_predict, dim=-1)
+                
+        x_edge_to_predict = self.dropout(x_edge_to_predict)
+        x_edge_to_predict = self.edge_to_predict_in_mlp(x_edge_to_predict)
+        
+        x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]] = x_edge_to_predict
+    
         
         
 

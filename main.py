@@ -2,22 +2,97 @@ import os
 import pickle
 import random
 from pathlib import Path
+import math
 
 import hydra
 import numpy as np
 import torch as th
-import torch.multiprocessing as mp
-from omegaconf import DictConfig
+import torch.distributed as dist
+from omegaconf import DictConfig, open_dict
 
 import graph_generation as gg
 
+def infer_distributed_params():
+    """Infer parameters for multi-GPU."""
+    # --- torchrun / torch.distributed.launch ---
+    if "RANK" in os.environ and "LOCAL_RANK" in os.environ:
+        return (
+            int(os.environ["RANK"]),
+            int(os.environ["LOCAL_RANK"]),
+            int(os.environ["WORLD_SIZE"])
+        )
+
+    # --- SLURM ---
+    if "SLURM_PROCID" in os.environ:
+        return (
+            int(os.environ["SLURM_PROCID"]),             # global rank
+            int(os.environ.get("SLURM_LOCALID", 0)),     # local GPU index
+            int(os.environ.get("SLURM_NTASKS", 1))       # world size
+        )
+
+    # --- Single GPU fallback ---
+    return 0, 0, 1
+
+
 @hydra.main(config_path="config", config_name="config", version_base="1.3")
-def main(cfg: DictConfig):
+def main(cfg: DictConfig):    
+    # --- Multi-GPU init ---
+    rank, local_rank, world_size = infer_distributed_params()
+    is_distributed = world_size > 1
+    
+    if is_distributed:
+        os.environ.setdefault("MASTER_ADDR", "localhost")
+        os.environ.setdefault("MASTER_PORT", "29500")
+    
+        dist.init_process_group(
+            backend="nccl",
+            rank=rank,
+            world_size=world_size,
+            init_method="env://",
+        )
+    
+    th.cuda.set_device(local_rank)
+    device = f"cuda:{local_rank}"
+    
     if cfg.debugging:
         os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
         
-    # Fix random seeds
-    seed = 1
+    # --- Config check ---
+    if not cfg.replay_buffer.critic_target in ['gae', 'monte_carlo']:
+        raise ValueError("Unknown critic target : {cfg.replay_buffer.critic_target}")
+        
+    # Add effective batch sizes to the config file
+    with open_dict(cfg.replay_buffer):
+        # --- Effective batch sizes for training ---
+        batch_eval_per_gpu = math.ceil(
+            cfg.replay_buffer.batch_size_eval_total / world_size
+        )
+        batch_eval_effective = min(
+            batch_eval_per_gpu,
+            cfg.replay_buffer.batch_size_eval_per_GPU_max
+        )
+        
+        cfg.replay_buffer.batch_size_eval_effective = batch_eval_effective
+        cfg.replay_buffer.n_gradient_accumulation_steps = math.ceil(
+            batch_eval_per_gpu / batch_eval_effective
+        )
+    
+        # --- Effective batch sizes for collection ---
+        batch_collect_per_gpu = math.ceil(
+            cfg.replay_buffer.n_trajectories_collect / world_size
+        )
+        batch_collect_effective = min(
+            batch_collect_per_gpu,
+            cfg.replay_buffer.batch_size_collect_per_GPU_max
+        )
+        
+        cfg.replay_buffer.batch_size_collect_effective = batch_collect_effective
+        cfg.replay_buffer.n_pass_collect = math.ceil(
+            batch_collect_per_gpu / batch_collect_effective
+        )
+        
+    # Fix seeds — make them different per rank to diversify data collection across processes
+    seed = 1 + local_rank
     random.seed(seed)
     np.random.seed(seed)
     th.manual_seed(seed)
@@ -108,13 +183,12 @@ def main(cfg: DictConfig):
             raise ValueError(f"Unknown critic model name: {cfg.critic_model.name}")
     else:
         critic_model = None
-        
 
     # Object that will handle everything regarding the hierarchical pipeline
     handler = gg.Handler(
         predict_placement=(cfg.training.placement == "predicted"),
-        batch_size_collect=cfg.replay_buffer.batch_size_collect,
-        batch_size_eval=cfg.replay_buffer.batch_size_eval,
+        batch_size_collect=cfg.replay_buffer.batch_size_collect_effective,
+        batch_size_eval=cfg.replay_buffer.batch_size_eval_effective,
         spectrum_extractor=spectrum_extractor,
         emb_features=cfg.actor_model.emb_features,
     )
@@ -146,11 +220,20 @@ def main(cfg: DictConfig):
         routing=routing,
         metrics=validation_metrics,
         cfg=cfg,
+        rank=local_rank,
+        world_size=world_size,
+        device=device,
     )
     
     trainer.train()
+    
+    
+    
+    # Wait for all processes to be finished before destroying multi-GPU
+    if is_distributed:
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
-    mp.set_start_method("spawn")
     main()

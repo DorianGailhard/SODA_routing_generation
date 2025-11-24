@@ -9,6 +9,7 @@ from omegaconf import OmegaConf
 from matplotlib.figure import Figure
 import wandb
 
+import torch.nn as nn
 from torch.optim import AdamW
 
 
@@ -27,26 +28,59 @@ class Trainer:
         policy_optimizer,
         routing,
         metrics,
-        cfg
+        cfg,
+        rank=0,
+        world_size=1,
+        device="cpu",
     ):
+        # Multi-GPU
+        self.rank = rank
+        self.world_size = world_size
+        self.device = device
+        
         self.routing = routing
         self.metrics = metrics
         self.cfg = cfg
+        
+        # Move models to correct device
+        actor_model = actor_model.to(self.device)
+        
+        if critic_model is not None:
+            critic_model = critic_model.to(self.device)
+            
+        if sign_net is not None:
+            sign_net = sign_net.to(self.device)
 
-        self.device = "cuda" if th.cuda.is_available() else "cpu"
-        self.sign_net = sign_net.to(self.device) if sign_net is not None else None
-        self.actor_model = actor_model.to(self.device)
-        
-        if self.cfg.optimizer.compute_value_function:
-            self.critic_model = critic_model.to(self.device)
+        # Wrap with DDP if distributed
+        self.is_distributed = self.world_size > 1
+        if self.is_distributed:
+            self.actor_model = nn.parallel.DistributedDataParallel(
+                actor_model, device_ids=[int(self.device.split(":")[-1])], output_device=int(self.device.split(":")[-1])
+            )
+            
+            if critic_model is not None:
+                self.critic_model = nn.parallel.DistributedDataParallel(
+                    critic_model, device_ids=[int(self.device.split(":")[-1])], output_device=int(self.device.split(":")[-1])
+                )
+            else:
+                self.critic_model = None
+
+            if sign_net is not None:
+                self.sign_net = nn.parallel.DistributedDataParallel(
+                    sign_net, device_ids=[int(self.device.split(":")[-1])], output_device=int(self.device.split(":")[-1])
+                )
+            else:
+                self.sign_net = None
         else:
-            self.critic_model = None
-        
+            # single-GPU / CPU
+            self.actor_model = actor_model
+            self.critic_model = critic_model
+            self.sign_net = sign_net
+
         self.handler = handler.to(self.device)
         
         
         self.placement = placement
-        
         if self.placement is not None:
             self.placement = self.placement.to(self.device)
         
@@ -56,22 +90,19 @@ class Trainer:
         # Optimizer
         params = list(self.actor_model.parameters())
         
-        if sign_net is not None:
+        if self.sign_net is not None:
             params += list(self.sign_net.parameters())
-        
-        if self.cfg.optimizer.compute_value_function:
-            params += list(self.critic_model.parameters())
             
+        if self.critic_model is not None:
+            params += list(self.critic_model.parameters())
+
         self.optimizer = AdamW(params, cfg.training.lr)
-        self.policy_optimizer = policy_optimizer
+        self.policy_optimizer = policy_optimizer # RL algorithm (PPO, REINFORCE, ...)
         
         # Replay buffer
-        if not cfg.replay_buffer.critic_target in ['gae', 'monte_carlo']:
-            raise ValueError("Unknown critic target : {cfg.replay_buffer.critic_target}")
-            
         self.replay_buffer = ReplayBuffer(
-            cfg.replay_buffer.batch_size_collect,
-            cfg.replay_buffer.batch_size_eval,
+            cfg.replay_buffer.batch_size_collect_effective,
+            cfg.replay_buffer.batch_size_eval_effective,
             cfg.replay_buffer.critic_target,
             cfg.replay_buffer.gamma,
             cfg.replay_buffer.lambda_,
@@ -87,24 +118,30 @@ class Trainer:
         else:
             self.run_id = None
 
-        # Logging (WandB)
-        if cfg.wandb.logging:
-            self.wandb_run = wandb.init(
-                project="routing-generation",
-                config=OmegaConf.to_container(cfg, resolve=True),
-                name=cfg.name,
-            )
+        if self.rank == 0: # Do it once across all processes
+            # WandB
+            if cfg.wandb.logging:
+                self.wandb_run = wandb.init(
+                    project="routing-generation",
+                    config=OmegaConf.to_container(cfg, resolve=True),
+                    name=cfg.name,
+                )
+            else:
+                self.wandb_run = None
             
-        num_actor_parameters = sum(p.numel() for p in actor_model.parameters())
-        if critic_model is not None:
-            num_critic_parameters = sum(p.numel() for p in critic_model.parameters())
-            print(f"Total number of model parameters: actor ({num_actor_parameters / 1e6} Million) ; critic ({num_critic_parameters / 1e6} Million)")
-        else:  
-            print(f"Total number of model parameters: {num_actor_parameters / 1e6} Million")
+            # Number of parameters
+            num_actor_parameters = sum(p.numel() for p in actor_model.parameters())
+            if critic_model is not None:
+                num_critic_parameters = sum(p.numel() for p in critic_model.parameters())
+                print(f"Total number of model parameters: actor ({num_actor_parameters / 1e6} Million) ; critic ({num_critic_parameters / 1e6} Million)")
+            else:  
+                print(f"Total number of model parameters: {num_actor_parameters / 1e6} Million")
+                
         
     def resume_from_checkpoint(self, resume):
         checkpoint_dir = self.output_dir / "checkpoints"
         assert checkpoint_dir.exists(), "No checkpoints found."
+        
         if isinstance(resume, bool):
             # resume from latest checkpoint
             checkpoint_path = max(
@@ -115,21 +152,37 @@ class Trainer:
             # resume from specific checkpoint
             checkpoint_path = checkpoint_dir / f"step_{resume}.pt"
 
-        checkpoint = th.load(checkpoint_path)
-        self.actor_model.load_state_dict(checkpoint["actor_model"])
+        checkpoint = th.load(checkpoint_path, map_location=self.device)
         
+        # Load differently whether it's distributed or not
+        actor_sd = checkpoint["actor_model"]
+        if self.is_distributed:
+            self.actor_model.module.load_state_dict(actor_sd)
+        else:
+            self.actor_model.load_state_dict(actor_sd)
+            
         if self.critic_model is not None:
-            self.critic_model.load_state_dict(checkpoint["critic_model"])
+            critic_sd = checkpoint["critic_model"]
+            if self.is_distributed:
+                self.critic_model.module.load_state_dict(critic_sd)
+            else:
+                self.critic_model.load_state_dict(critic_sd)
             
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         self.step = checkpoint["step"]
         self.run_id = checkpoint["run_id"]
         
     def save_checkpoint(self):
-        """Save actor_model."""
+        if self.rank != 0: # Write checkpoint only once across processes
+            return
+
         checkpoint = {}
-        checkpoint["actor_model"] = self.actor_model.state_dict()
-        checkpoint["critic_model"] = self.critic_model.state_dict() if self.critic_model is not None else None
+        
+        actor = self.actor_model.module.state_dict() if self.is_distributed else self.actor_model.state_dict()
+        critic = None if self.critic_model is None else (self.critic_model.module.state_dict() if self.is_distributed else self.critic_model.state_dict())
+        
+        checkpoint["actor_model"] = actor
+        checkpoint["critic_model"] = critic
         checkpoint["optimizer"] = self.optimizer.state_dict()
         checkpoint["step"] = self.step
         checkpoint["run_id"] = self.run_id
@@ -140,9 +193,10 @@ class Trainer:
         th.save(checkpoint, checkpoint_file)
         
     def train(self):
-        print(f"Training model on {self.device}")
+        if self.rank == 0:
+            print(f"Training model on {self.device}")
+            
         self.actor_model.train()
-        
         if self.critic_model is not None:
             self.critic_model.train()
         
@@ -249,18 +303,19 @@ class Trainer:
 
     def run_step(self):
         logs = {}
-        accumulation_steps = self.cfg.replay_buffer.n_pass_accumulation
+        accumulation_steps = self.cfg.replay_buffer.n_gradient_accumulation_steps
         approx_kl = 0.
     
         self.optimizer.zero_grad()  # reset grads before accumulation
     
         for i in range(accumulation_steps):
             batch, old_values, old_log_probs, advantages, returns = self.replay_buffer.sample()
-    
+        
+            # Evaluate policy for the sampled batch
             new_log_probs, new_values, entropy = self.handler.evaluate_sample(
                 self.routing, batch, self.actor_model, self.critic_model, self.sign_net
             )
-    
+        
             kwargs = {
                 "old_log_probs": old_log_probs,
                 "values": new_values,
@@ -268,13 +323,21 @@ class Trainer:
                 "advantages": advantages,
                 "entropy": entropy,
             }
-    
+        
             batch_loss, batch_logs = self.policy_optimizer(
                 self.step, returns, new_log_probs, **kwargs
             )
-    
-            # Normalize loss for gradient accumulation
-            (batch_loss / accumulation_steps).backward()
+        
+            # If distributed and accumulating, avoid syncing grads until the last accumulation step
+            if self.is_distributed and accumulation_steps > 1:
+                if i < accumulation_steps - 1:
+                    with self.actor_model.no_sync():
+                        (batch_loss / accumulation_steps).backward()
+                else:
+                    (batch_loss / accumulation_steps).backward()
+            else:
+                (batch_loss / accumulation_steps).backward()
+
     
             # Accumulate logs (averaged over accumulation steps)
             for k, v in batch_logs.items():
@@ -361,6 +424,9 @@ class Trainer:
         
     def log(self, log_dict: dict, prefix: str = "", indent: int = 0):
         """Logs an arbitrarily nested dict to the console and wandb."""
+        if self.rank != 0:
+            return
+        
         for key, value in log_dict.items():
             if isinstance(value, dict):
                 print(f"{'   ' * indent}{key}:")
