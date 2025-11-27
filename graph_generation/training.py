@@ -1,4 +1,5 @@
 import torch as th
+import torch.distributed as dist
 from pathlib import Path
 from time import time
 
@@ -105,8 +106,7 @@ class Trainer:
             cfg.replay_buffer.batch_size_eval_effective,
             cfg.replay_buffer.critic_target,
             cfg.replay_buffer.gamma,
-            cfg.replay_buffer.lambda_,
-            cfg.replay_buffer.normalize_advantages
+            cfg.replay_buffer.lambda_
         )
         
         self.step = 0
@@ -114,7 +114,9 @@ class Trainer:
         # Resume from checkpoint
         if cfg.training.resume:
             self.resume_from_checkpoint(cfg.training.resume)
-            print(f"Resuming training from step {self.step}")
+            
+            if self.rank == 0:
+                print(f"Resuming training from step {self.step}")
         else:
             self.run_id = None
 
@@ -230,8 +232,12 @@ class Trainer:
             log_outputs, new_collection_flag = self.run_step()
             
             # if new_collection_flag = True, trigger a new collection of trajectories
-            if new_collection_flag:
-                print("KL divergence between old and new policy too high, collecting new trajectories.")
+            if self.is_distributed:
+                dist.all_reduce(new_collection_flag, op=dist.ReduceOp.MAX) # Check if one of the processes needs to recollect trajectories
+                
+            if new_collection_flag.item() == 1:
+                if self.rank == 0:
+                    print(f"KL divergence between old and new policy too high, collecting new trajectories. Step {self.step}.")
                 i_collect_buffer = -1
             
             
@@ -312,7 +318,7 @@ class Trainer:
             batch, old_values, old_log_probs, advantages, returns = self.replay_buffer.sample()
         
             # Evaluate policy for the sampled batch
-            new_log_probs, new_values, entropy = self.handler.evaluate_sample(
+            new_log_probs, new_values, entropy, switch_logits, grouped_logits, placement_logits = self.handler.evaluate_sample(
                 self.routing, batch, self.actor_model, self.critic_model, self.sign_net
             )
         
@@ -324,9 +330,34 @@ class Trainer:
                 "entropy": entropy,
             }
         
-            batch_loss, batch_logs = self.policy_optimizer(
+            batch_loss, logs = self.policy_optimizer(
                 self.step, returns, new_log_probs, **kwargs
             )
+            
+            # Add regularization
+            reg_loss = self.cfg.training.regularization_logits * (
+                th.mean(switch_logits**2)
+                + th.mean(grouped_logits**2)
+                + th.mean(placement_logits**2)
+            )
+            
+            batch_loss += reg_loss
+            
+            # Add metrics for logits
+            logs["switch_logit_abs_max"] = switch_logits.abs().max().item()
+            logs["switch_logit_mean"] = switch_logits.mean().item()
+            logs["switch_logit_std"] = switch_logits.std().item()
+            
+            if grouped_logits.size(0) > 0:
+                logs["route_logit_abs_max"] = grouped_logits.abs().max().item()
+                logs["route_logit_mean"] = grouped_logits.mean().item()
+                logs["route_logit_std"] = grouped_logits.std().item()
+            
+            if placement_logits is not None and placement_logits.size(0) > 0:
+                logs["placement_logit_abs_max"] = placement_logits.abs().max().item()
+                logs["placement_logit_mean"] = placement_logits.mean().item()
+                logs["placement_logit_std"] = placement_logits.std().item()
+
         
             # If distributed and accumulating, avoid syncing grads until the last accumulation step
             if self.is_distributed and accumulation_steps > 1:
@@ -337,11 +368,6 @@ class Trainer:
                     (batch_loss / accumulation_steps).backward()
             else:
                 (batch_loss / accumulation_steps).backward()
-
-    
-            # Accumulate logs (averaged over accumulation steps)
-            for k, v in batch_logs.items():
-                logs[k] = logs.get(k, 0) + v / accumulation_steps
             
             # Compute approx kl divergence
             with th.no_grad():
@@ -366,7 +392,7 @@ class Trainer:
         logs["approx_kl"] = approx_kl
         
         # Determine if a new batch of trajectories should be collected
-        new_collection_flag = abs(approx_kl) >= self.cfg.replay_buffer.kl_limit
+        new_collection_flag = th.tensor(int(abs(approx_kl) >= self.cfg.replay_buffer.kl_limit), device="cuda")
         
         return logs, new_collection_flag
 

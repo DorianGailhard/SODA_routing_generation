@@ -6,5 +6,6 @@ parameters:
   value_coef: 0.5
   entropy_coef: 0.01
   entropy_decay_rate: 1 # no decay
+  
   clip_value_loss: False
-  warm_up_n: 2_000 # Number of warm up steps where only critic is trained
+  normalize_advantages: True

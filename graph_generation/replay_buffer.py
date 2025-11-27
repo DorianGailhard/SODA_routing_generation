@@ -4,12 +4,11 @@ import math
 from itertools import chain
 
 class ReplayBuffer:
-    def __init__(self, batch_size_collect, batch_size_eval, critic_target, gamma=0.99, lambda_=0.95, normalize_advantages=True):
+    def __init__(self, batch_size_collect, batch_size_eval, critic_target, gamma=0.99, lambda_=0.95):
         # --- Hyperparameters ---
         self.critic_target = critic_target
         self.gamma = gamma
         self.lambda_ = lambda_
-        self.normalize_advantages = normalize_advantages
         
         # --- Lists for environment states ---
         self.batch = []
@@ -149,10 +148,6 @@ class ReplayBuffer:
         self.returns = th.cat(self.returns)
         self.last_step_flag = th.cat(self.last_step_flag)
         
-        # --- Normalize advantages ---
-        if self.normalize_advantages:
-            self.advantages = (self.advantages - self.advantages.mean()) / (self.advantages.std() + 1e-8)
-        
 
         # --- Collate environment states ---
         # --- Compute node offsets ---
@@ -221,7 +216,7 @@ class ReplayBuffer:
     
         # --- Randomly sample batch indices using torch ---
         selected_batches, _ = th.randperm(num_batches, device=device)[: self.batch_size_eval].sort()
-    
+
         # --- Node masks ---
         mask_nodes = th.isin(self.batch, selected_batches)
         mask_nodes_type0 = mask_nodes[self.node_type == 0]
@@ -291,7 +286,7 @@ class ReplayBuffer:
         Update running mean and variance using Welford's algorithm.
         x is a tensor of returns (flattened).
         """
-        x = x.detach().float()
+        x = x.float()
         batch_count = x.numel()
         batch_mean = x.mean()
         batch_var = x.var(unbiased=False)
@@ -313,4 +308,4 @@ class ReplayBuffer:
         self.rewards_count = new_count
 
     def clear(self):
-        self.__init__(self.batch_size_collect, self.batch_size_eval, self.critic_target, self.gamma, self.lambda_, self.normalize_advantages)
+        self.__init__(self.batch_size_collect, self.batch_size_eval, self.critic_target, self.gamma, self.lambda_)

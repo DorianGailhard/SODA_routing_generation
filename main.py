@@ -202,8 +202,8 @@ def main(cfg: DictConfig):
             value_coef=cfg.optimizer.parameters.value_coef,
             entropy_coef=cfg.optimizer.parameters.entropy_coef,
             clip_value_loss=cfg.optimizer.parameters.clip_value_loss,
-            entropy_decay_rate=cfg.optimizer.parameters.entropy_decay_rate,
-            warm_up_n=cfg.optimizer.parameters.warm_up_n
+            normalize_advantages=cfg.optimizer.parameters.normalize_advantages,
+            entropy_decay_rate=cfg.optimizer.parameters.entropy_decay_rate
         )
     else:
         raise ValueError(f"Unknown policy optimizer name: {cfg.optimizer.name}")
