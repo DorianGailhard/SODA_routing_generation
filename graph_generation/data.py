@@ -26,12 +26,12 @@ class Routing:
         self.blockages_positions = th.stack([th.tensor(block["pos"], device=self.device) for block in routing["blockages"]], dim=0) / normalizing_factor
         self.blockages_dimensions = th.stack([th.tensor(block["dim"], device=self.device) for block in routing["blockages"]], dim=0) / normalizing_factor
         
-        self.placement_positions = self.compute_placement_positions()
-        
         # Initialize Manhattan distance calculator
         if not positions_predicted_by_model:
+            self.placement_positions = None
             self.manhattan_calculator = ManhattanDistanceCalculator(self.floorplan_dim, self.blockages_positions, self.blockages_dimensions, self.device)
         else:
+            self.placement_positions = self.compute_placement_positions()
             self.manhattan_calculator = ManhattanDistanceCalculator_FinitePositions(self.floorplan_dim, self.blockages_positions, self.blockages_dimensions, self.placement_positions, self.device)
         
     def routing_to_torch_sparse(self, route_graph):
@@ -77,17 +77,21 @@ class Routing:
         # Create adjacency matrix as sparse tensor
         adjacency_matrix = SparseTensor.from_edge_index(edge_index, sparse_sizes=(num_nodes, num_nodes)).coalesce(reduce="mean")
         
-        # Convert to tensors
-        node_type = th.tensor(node_type_list, dtype=th.long, device=self.device)
-        positions = th.tensor(positions_list, dtype=th.float32, device=self.device)
+        # Convert to numpy ndarrays
+        node_type_np = np.asarray(node_type_list, dtype=np.int64)
+        positions_np = np.asarray(positions_list, dtype=np.float32)
         
         # Sort so we have node_type = [0, 0, ... 1, 1, ... 2 .. 3]
-        sorted_order = th.argsort(node_type)
-        
+        sorted_order = np.argsort(node_type_np, kind="stable")
+        node_type_np = node_type_np[sorted_order]
+        positions_np = positions_np[sorted_order[node_type_np != 3]]
         adjacency_matrix = adjacency_matrix[sorted_order, :][:, sorted_order]
-        node_type = node_type[sorted_order]
-        positions = positions[sorted_order[node_type != 3]]
         
+        # Convert to torch tensors
+        node_type = th.tensor(node_type_np, dtype=th.long, device=self.device)
+        positions = th.tensor(positions_np, dtype=th.float32, device=self.device)
+        
+        # Remove node_type == 3
         node_type_no_3 = node_type[node_type != 3]
         
         return adjacency_matrix, node_type, positions[node_type_no_3 == 0], positions[node_type_no_3 == 1], positions[node_type_no_3 == 2], list(init_target_pairs)
@@ -137,10 +141,10 @@ class Routing:
             route = (node_attrs[init]["label"], node_attrs[target]["label"])
             
             processed_routes.setdefault(edge, []).append(route)
-        
+            
         # Add edges
         for (u, v), routes in processed_routes.items():
-            routing.add_edge(u, v, attrs={"routes": routes})
+            routing.add_edge(u, v, routes=routes)
             
         return routing
     
@@ -192,52 +196,88 @@ class Routing:
         blockage_sizes = self.blockages_dimensions
         blockage_maxs = blockage_mins + blockage_sizes
     
-        # Collect y (row) and x (col) coordinates from blockage corners
-        y_coords = th.cat([
-            blockage_mins[:, 0], 
+        # --- 1. Build Hanan grid (correct x/y axis) ---
+        x_coords = th.cat([
+            blockage_mins[:, 0],
             blockage_maxs[:, 0],
             self.init_positions[:, 0],
             self.target_positions[:, 0]
         ]).unique()
     
-        x_coords = th.cat([
-            blockage_mins[:, 1], 
+        y_coords = th.cat([
+            blockage_mins[:, 1],
             blockage_maxs[:, 1],
             self.init_positions[:, 1],
             self.target_positions[:, 1]
         ]).unique()
     
-        # Build full Hanan grid
-        yy, xx = th.meshgrid(y_coords, x_coords, indexing='ij')
-        positions = th.stack([yy.flatten(), xx.flatten()], dim=1)  # [n_positions, 2]
+        xx, yy = th.meshgrid(x_coords, y_coords, indexing='xy')
+        positions = th.stack([xx.flatten(), yy.flatten()], dim=1)  # [P, 2]
     
-        # Filter out points inside any blockage
-        pos = positions.unsqueeze(1)  # [n_positions, 1, 2]
-        blk_min = blockage_mins.unsqueeze(0)  # [1, n_blockages, 2]
-        blk_max = blockage_maxs.unsqueeze(0)  # [1, n_blockages, 2]
+        # --- 2. Detect points inside blockages ---
+        pos = positions.unsqueeze(1)     # [P, 1, 2]
+        blk_min = blockage_mins.unsqueeze(0)  # [1, B, 2]
+        blk_max = blockage_maxs.unsqueeze(0)  # [1, B, 2]
     
-        inside_y = (pos[:, :, 0] > blk_min[:, :, 0]) & (pos[:, :, 0] < blk_max[:, :, 0])
-        inside_x = (pos[:, :, 1] > blk_min[:, :, 1]) & (pos[:, :, 1] < blk_max[:, :, 1])
-        inside_any_block = (inside_y & inside_x).any(dim=1)
+        px, py = pos[:, :, 0], pos[:, :, 1]
+        xmin, ymin = blk_min[:, :, 0], blk_min[:, :, 1]
+        xmax, ymax = blk_max[:, :, 0], blk_max[:, :, 1]
     
-        # Handle seam points ---
-        # A point is "on the border" of a blockage if its y matches the top/bottom edge
-        # while x is inside horizontally, OR its x matches left/right edge while y is inside vertically
-        on_horizontal_border = ((pos[:, :, 0] == blk_min[:, :, 0]) | (pos[:, :, 0] == blk_max[:, :, 0])) \
-                               & (pos[:, :, 1] >= blk_min[:, :, 1]) & (pos[:, :, 1] <= blk_max[:, :, 1])
-        on_vertical_border = ((pos[:, :, 1] == blk_min[:, :, 1]) | (pos[:, :, 1] == blk_max[:, :, 1])) \
-                             & (pos[:, :, 0] >= blk_min[:, :, 0]) & (pos[:, :, 0] <= blk_max[:, :, 0])
+        inside_x = (px > xmin) & (px < xmax)
+        inside_y = (py > ymin) & (py < ymax)
     
-        on_border = on_horizontal_border | on_vertical_border  # [n_positions, n_blockages]
-        n_borders = on_border.sum(dim=1)  # count how many blockages share this point
+        inside_any_block = (inside_x & inside_y).any(dim=1)
     
-        # Valid if not inside a block, and not on seams (≤1 border contact is fine)
-        valid_positions = positions[(~inside_any_block) & (n_borders <= 1)]
+        # --- 3. Seam detection ---
+        tol = 1e-6
+        
+        # Check which blockages each point is on the border of
+        on_vert = (px - xmin).abs() <= tol  # (P, B) - point on vertical border of blockage
+        on_vert &= (py > ymin) & (py < ymax)
+        
+        on_horiz = (py - ymin).abs() <= tol  # (P, B) - point on horizontal border of blockage
+        on_horiz &= (px > xmin) & (px < xmax)
+        
+        # For each pair of blockages, check if their ranges overlap (B, B)
+        # Use the original blockage boundaries, not the broadcasted ones
+        blk_xmin = blockage_mins[:, 0]  # (B,)
+        blk_ymin = blockage_mins[:, 1]  # (B,)
+        blk_xmax = blockage_maxs[:, 0]  # (B,)
+        blk_ymax = blockage_maxs[:, 1]  # (B,)
+        
+        overlap_y = (blk_ymin.unsqueeze(1) <= blk_ymax.unsqueeze(0)) & \
+                    (blk_ymax.unsqueeze(1) >= blk_ymin.unsqueeze(0))
+        
+        overlap_x = (blk_xmin.unsqueeze(1) <= blk_xmax.unsqueeze(0)) & \
+                    (blk_xmax.unsqueeze(1) >= blk_xmin.unsqueeze(0))
+        
+        # Mask to exclude self-comparisons
+        B = blk_xmin.shape[0]
+        not_same = ~th.eye(B, dtype=th.bool, device=blk_xmin.device)
+        
+        # For vertical seams: point on vertical border of two different blockages
+        # whose y-ranges overlap
+        vert_seam_pairs = on_vert.unsqueeze(2) & on_vert.unsqueeze(1)  # (P, B, B)
+        vert_seam_pairs &= overlap_y.unsqueeze(0)  # (P, B, B)
+        vert_seam_pairs &= not_same.unsqueeze(0)   # Exclude same blockage
+        vert_seam = vert_seam_pairs.any(dim=2).any(dim=1)  # (P,)
+        
+        # For horizontal seams: point on horizontal border of two different blockages
+        # whose x-ranges overlap
+        horiz_seam_pairs = on_horiz.unsqueeze(2) & on_horiz.unsqueeze(1)  # (P, B, B)
+        horiz_seam_pairs &= overlap_x.unsqueeze(0)  # (P, B, B)
+        horiz_seam_pairs &= not_same.unsqueeze(0)   # Exclude same blockage
+        horiz_seam = horiz_seam_pairs.any(dim=2).any(dim=1)  # (P,)
+        
+        seam = vert_seam | horiz_seam
+    
+        # --- 4. Final valid placements ---
+        valid_positions = positions[(~inside_any_block) & (~seam)]
     
         return valid_positions
 
     def get_wirelength(self, adj: SparseTensor, node_type: th.Tensor,
-                   positions_switches: th.Tensor, batch: th.Tensor) :
+                   positions_switches: th.Tensor, batch: th.Tensor, test=False) :
         """
         Vectorized total wirelength computation using batched Manhattan distances.
         Return both wirelength and routelength.
@@ -276,30 +316,22 @@ class Routing:
         row_s2s, col_s2s, n_s2s = adj_switch.coo()
         
         wirelength, routelength = accumulate_distances(positions_switches[row_s2s], positions_switches[col_s2s], n_s2s, batch_switch[row_s2s], batch_size)
-        total_wirelength += wirelength/2   # /2 because we count twice each edge, s1 -> s2 and s2 -> s1
-        total_routelength += routelength/2
+        total_wirelength += wirelength
+        total_routelength += routelength
         
         # --------- 2. Initiator → Route → Switch (no switch before route) ----------
-        route_with_switch_before = th.zeros_like(type3)
-        route_with_switch_before.index_put_((col,), (type0[row] & type3[col]), accumulate=True)
-        valid_route_nodes = type3 & ~route_with_switch_before
-        
-        adj_init_to_route = adj[type1, valid_route_nodes]
-        adj_route_to_switch = adj[valid_route_nodes, type0]
+        adj_init_to_route = adj[type1, type3]
+        adj_route_to_switch = adj[type3, type0]
         adj_combined = adj_init_to_route @ adj_route_to_switch
         row_ir, col_ir, n_ir = adj_combined.coo()
         
         wirelength, routelength = accumulate_distances(self.init_positions[row_ir % n_init], positions_switches[col_ir], n_ir, batch_switch[col_ir], batch_size)
         total_wirelength += wirelength
         total_routelength += routelength
-    
+        
         # --------- 3. Switch → Route → Target (no switch after route) ----------
-        route_with_switch_after = th.zeros_like(type3)
-        route_with_switch_after.index_put_((row,), (type3[row] & type0[col]), accumulate=True)
-        valid_route_nodes = type3 & ~route_with_switch_after
-    
-        adj_switch_to_route = adj[type0, valid_route_nodes]
-        adj_route_to_target = adj[valid_route_nodes, type2]
+        adj_switch_to_route = adj[type0, type3]
+        adj_route_to_target = adj[type3, type2]
         adj_combined = adj_switch_to_route @ adj_route_to_target
         row_rt, col_rt, n_rt = adj_combined.coo()
         
@@ -307,11 +339,16 @@ class Routing:
         total_wirelength += wirelength
         total_routelength += routelength
         
-        # Set batch size to 1 and uncomment to compare the wirelength computed to a reference implementation using A*
-        """
-        wire_two = self.compute_wirelength_reference(adj, node_type, positions_switches, self.init_positions, self.target_positions, batch, self.floorplan_dim, self.blockages_positions, self.blockages_dimensions)
-        print(f"total_wirelength : {total_wirelength}")
-        print(f"wire_two : {wire_two}")"""
+        # Uncomment to compare the wirelength computed to a reference implementation using A*
+        """if test:
+            wire_two = []
+            
+            for i in range(batch.max().item()+1):
+                wirel = self.compute_wirelength_reference(adj[batch == i, : ][:, batch == i], node_type[batch == i], positions_switches[batch[node_type == 0] == i], self.init_positions, self.target_positions, batch, self.floorplan_dim, self.blockages_positions, self.blockages_dimensions)
+                wire_two.append(wirel)
+            
+            print(f"total_wirelength : {total_wirelength[:10]}")
+            print(f"wire_two : {wire_two[:10]}")"""
         
         return total_wirelength, total_routelength
 
@@ -323,7 +360,7 @@ class Routing:
         Policy: if an edge cannot be routed (no path), its length is np.inf and total_length will become np.inf.
                 Change policy if you prefer raising or skipping unreachable edges.
         """
-        G = self.torch_sparse_to_routing(adj, node_type, positions_switches)
+        G = self.torch_sparse_to_routing_wirelength(adj, node_type, positions_switches)
         
         pos = {}
         
@@ -337,6 +374,53 @@ class Routing:
         blockages_positions = blockages_positions.cpu().numpy()
         blockages_dimensions = blockages_dimensions.cpu().numpy()
         return draw_manhattan_paths(None, G, pos, floorplan_size, blockages_positions, blockages_dimensions)
+    
+    def torch_sparse_to_routing_wirelength(self, adj_matrix, node_type, positions_switches):
+        routing = nx.DiGraph()
+        
+        # Get positions
+        positions = th.zeros((node_type.size(0), 2), device=self.device)
+        positions[node_type == 0] = positions_switches
+        positions[node_type == 1] = self.init_positions
+        positions[node_type == 2] = self.target_positions
+        
+        # Create nodes
+        type_for_label = {0: "switch", 1: "init", 2: "target"}
+        node_indices = th.where(node_type != 3)[0]
+        node_attrs = {
+            i.item(): {
+                'T': node_type[i].item(),
+                'x': positions[i][0].item(),
+                'y': positions[i][1].item(),
+                'label': type_for_label[node_type[i].item()] + str((node_type[:i] == node_type[i]).sum().item())
+            } for i in node_indices
+        }
+        
+        routing.add_nodes_from(node_attrs.items())
+        
+        # Find route nodes (type 3)
+        row, col, _ = adj_matrix.coo()
+        
+        route_nodes = th.where(node_type == 3)[0]
+        processed_routes = {}
+        
+        # Process route nodes
+        for route_node in route_nodes:
+            route_node = route_node.item()
+            
+            neighbor_in = row[col == route_node][0].item()
+            neighbor_out = col[row == route_node][0].item()
+            
+            # Update processed routes
+            edge = (neighbor_in, neighbor_out) # edge in the graph with collapsed route nodes
+            
+            processed_routes.setdefault(edge, [])
+        
+        # Add edges
+        for (u, v), routes in processed_routes.items():
+            routing.add_edge(u, v)
+            
+        return routing
         
 def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, blockages_dimensions):
     """

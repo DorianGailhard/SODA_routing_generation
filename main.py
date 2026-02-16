@@ -169,16 +169,6 @@ def main(cfg: DictConfig):
                 num_layers=cfg.actor_model.num_layers,
                 dropout=cfg.actor_model.dropout
             )
-        elif cfg.critic_model.name == "google":
-            critic_model = gg.model.GRLCritic(
-                init_in_features=2,
-                target_in_features=2,
-                switch_in_features=2,
-                emb_features=cfg.actor_model.emb_features,
-                hidden_features=cfg.actor_model.hidden_features,
-                num_gnn_layers=cfg.actor_model.num_layers,
-                dropout=cfg.actor_model.dropout
-            )
         else:
             raise ValueError(f"Unknown critic model name: {cfg.critic_model.name}")
     else:
@@ -195,7 +185,10 @@ def main(cfg: DictConfig):
     
     # Policy update
     if cfg.optimizer.name == "REINFORCE":
-        policy_optimizer = gg.optimizer.Reinforce(gamma=cfg.optimizer.parameters.gamma)
+        policy_optimizer = gg.optimizer.Reinforce(
+            gamma=cfg.optimizer.parameters.gamma,
+            reg_logits_coef=cfg.training.regularization_logits
+        )
     elif cfg.optimizer.name == "PPO":
         policy_optimizer = gg.optimizer.PPO(
             clip_epsilon=cfg.optimizer.parameters.clip_epsilon,
@@ -203,7 +196,9 @@ def main(cfg: DictConfig):
             entropy_coef=cfg.optimizer.parameters.entropy_coef,
             clip_value_loss=cfg.optimizer.parameters.clip_value_loss,
             normalize_advantages=cfg.optimizer.parameters.normalize_advantages,
-            entropy_decay_rate=cfg.optimizer.parameters.entropy_decay_rate
+            entropy_decay_rate=cfg.optimizer.parameters.entropy_decay_rate,
+            reg_logits_coef=cfg.training.regularization_logits,
+            warm_up=cfg.optimizer.parameters.warm_up
         )
     else:
         raise ValueError(f"Unknown policy optimizer name: {cfg.optimizer.name}")

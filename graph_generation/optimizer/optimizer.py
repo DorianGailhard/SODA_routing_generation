@@ -8,5 +8,5 @@ class Optimizer(ABC):
         pass
 
     @abstractmethod
-    def __call__(self, step, returns, log_probs, **kwargs):
+    def __call__(self, step, returns, log_probs, switch_logits, grouped_logits, placement_logits, **kwargs):
         pass

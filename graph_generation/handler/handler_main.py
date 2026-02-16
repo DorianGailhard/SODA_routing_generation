@@ -36,6 +36,8 @@ class Handler:
 
     def evaluate_sample(self, routing, batch, actor_model: Module, critic_model: Module, sign_net: Module):
         """Train on a batch of samples."""
+        logs = {}
+        
         init_positions = th.concatenate([routing.init_positions]*self.batch_size_eval, dim=0)
         target_positions = th.concatenate([routing.target_positions]*self.batch_size_eval, dim=0)
         
@@ -84,26 +86,36 @@ class Handler:
         else:
             value = None
             
-        entropy = th.zeros(self.batch_size_eval, device=self.device, dtype=th.float)
-            
+        
+        
         # ----- Step 1: Switch Expansion -----
         switch_pred = switch_pred.float() # 0 corresponds to switch expansions, other indices to the predicted positions
         switch_expansions_probs = softmax(switch_pred[:, 0], batch["batch"][batch["node_type"] == 0]) # Normalize probs for switch expansion
-        entropy = entropy.scatter_add_(0, batch["batch"][batch["node_type"] == 0], -(switch_expansions_probs * switch_expansions_probs.clamp(min=1e-8).log())) 
-        switch_probs = switch_expansions_probs[batch["switch_expansion_true"] == 2] # Extract switch prob for the switch that was expanded
         
+        entropy_expansion = scatter(
+            -switch_expansions_probs * switch_expansions_probs.clamp(min=1e-8).log(),
+            batch["batch"][batch["node_type"] == 0],
+            dim=0,
+            dim_size=self.batch_size_eval,
+            reduce='sum'
+        )
+        entropy_expansion = entropy_expansion[~batch["last_step_flag"]] # Keep only for expanding steps
+
+        switch_probs = switch_expansions_probs[batch["switch_expansion_true"] == 2] # Extract switch prob for the switch that was expanded
         switch_logits = switch_pred[:, 0] # Store logits for later
+        
+        
         
         # ----- Step 2: Route selection -----
         route_edge_pred = route_edge_pred.float().squeeze(1)
 
         # Map edge to its prediction index in the tensor
         n = batch["node_type"].size(0)
-        edge_num_to_num_in_pred = edge_index_to_num(edge_index_to_predict, n)
+        edge_id_to_edge_num = edge_index_to_num(edge_index, n)
         
         # Compute the predicted logit for each possiblity for each route to predict as mean(pred of edges composing it)
-        two_step_logits = compute_route_score(batch["routes_two_steps"], n, edge_num_to_num_in_pred, route_edge_pred)
-        three_step_logits = compute_route_score(batch["routes_three_steps"], n, edge_num_to_num_in_pred, route_edge_pred)
+        two_step_logits = compute_route_score(batch["routes_two_steps"], n, edge_id_to_edge_num, route_edge_pred)
+        three_step_logits = compute_route_score(batch["routes_three_steps"], n, edge_id_to_edge_num, route_edge_pred)
         
         # Get probs for the chosen routes in the trajectory
         if edge_index_to_predict.numel() > 0:
@@ -114,6 +126,12 @@ class Handler:
                 two_step_logits.reshape(-1, 2),      # Two possibilites for the same route, with length 2
                 three_step_logits.reshape(-1, 2)     # Same for routes of length 3, thus why the reshape
             ], dim=1)  # Shape: [num_groups, 4]
+            
+            std = grouped_logits.std(dim=0)
+            logs["grouped_logits_std0"] = std[0].item()
+            logs["grouped_logits_std1"] = std[1].item()
+            logs["grouped_logits_std2"] = std[2].item()
+            logs["grouped_logits_std3"] = std[3].item()
             
             grouped_probs = F.softmax(grouped_logits, dim=1) # Normalize probs along 4 possibilities
             
@@ -126,27 +144,47 @@ class Handler:
                 grouped_probs=grouped_probs
             )
             
-            entropy = entropy.scatter_add_(0, route_selection_batch, compute_entropy(grouped_probs))
+            entropy_route = scatter(
+                compute_entropy(grouped_probs),
+                route_selection_batch,
+                dim=0,
+                dim_size=self.batch_size_eval,
+                reduce='sum'
+            )
         else:
+            entropy_route = th.zeros(self.batch_size_eval, device=self.device)
             route_selection_probs = th.empty(0, dtype=th.float, device=self.device)
             route_selection_batch = th.empty(0, dtype=th.int, device=self.device)
             grouped_logits = th.empty(0, dtype=th.float, device=self.device)
             
             
+            
         # ----- Step 3: Placement -----
         children_switches_mask = (batch["state"].squeeze(1) != 0) # Only children of expansion can be moved
         placement_logits = None # Store logits for later
+        entropy_placement = None
         
         if self.predict_placement:
             placement_probs = F.softmax(switch_pred[:, 1:], dim=1) # Normalize probs for placement
-            entropy = entropy.scatter_add_(0, batch["batch"][batch["node_type"] == 0], compute_entropy(placement_probs))
-            placement_probs_selected = placement_probs[th.arange(placement_probs.size(0), dtype=th.long, device=switch_pred.device), batch["chosen_placement_true"]]
+            logs["placement_std_max"] = switch_pred[:,1:].std(dim=0).max().item()
             
+            entropy_placement = scatter(
+                compute_entropy(placement_probs)[children_switches_mask],
+                batch["batch"][batch["node_type"] == 0][children_switches_mask],
+                dim=0,
+                dim_size=self.batch_size_eval,
+                reduce='sum'
+            )
+            
+            placement_probs_selected = placement_probs[th.arange(placement_probs.size(0), dtype=th.long, device=switch_pred.device), batch["chosen_placement_true"]]
             placement_logits = switch_pred[children_switches_mask, 1:]
+        else:
+            entropy_placement = th.zeros(self.batch_size_eval, device=self.device)
+
 
         # Compute log probs
         # --- switch log probs ---
-        # For each element in batch: if not last_step_flag[b], use log(switch_probs[b]); else 0        
+        # Ignore switch for samples where last_step_flag == True        
         switch_log_prob = th.where(
             batch["last_step_flag"],
             th.zeros_like(switch_probs),
@@ -154,31 +192,34 @@ class Handler:
         )  # [B,1]
         
         # --- route selection log probs ---
-        route_log_prob = th.zeros(self.batch_size_eval, device=route_selection_probs.device)
-        route_log_prob.scatter_add_(0, route_selection_batch, th.log(route_selection_probs))
+        route_log_prob = scatter(
+            th.log(route_selection_probs),
+            route_selection_batch,
+            dim=0,
+            dim_size=self.batch_size_eval,
+            reduce='sum'
+        )
         
         # --- placement log probs ---
         if self.predict_placement:
             placement_batch = batch["batch"][batch["node_type"] == 0]
-            placement_log_prob = th.zeros(self.batch_size_eval, device=placement_probs_selected.device)
-            placement_log_prob.scatter_add_(0, placement_batch[children_switches_mask], th.log(placement_probs_selected[children_switches_mask]))
+            placement_log_prob = scatter(
+                th.log(placement_probs_selected[children_switches_mask]),
+                placement_batch[children_switches_mask],
+                dim=0,
+                dim_size=self.batch_size_eval,
+                reduce='sum'
+            )
         else:
             placement_log_prob = th.zeros(self.batch_size_eval, device=switch_probs.device)
         
         # --- stack all three components ---
         all_log_probs = th.stack([switch_log_prob, route_log_prob, placement_log_prob], dim=1)  # [B,3]
         
-        # --- build per-sample mask ---
-        # mask shape: [B,3]
-        mask = th.ones(self.batch_size_eval, 3, device=self.device)
-        mask[:, 0] = (~batch["last_step_flag"]).float()  # ignore switch for samples where last_step_flag == True
-        if not self.predict_placement:
-            mask[:, 2] = 0  # ignore placement if not predicted globally
+        # --- compute log prob ---
+        log_prob = all_log_probs.sum(dim=1)  # [B]
         
-        # --- apply mask and compute log prob ---
-        log_prob = (all_log_probs * mask).sum(dim=1)  # [B]
-        
-        return log_prob, value, entropy, switch_logits, grouped_logits, placement_logits
+        return log_prob, value, entropy_expansion, entropy_route, entropy_placement, switch_logits, grouped_logits, placement_logits, logs
 
 
 
@@ -212,7 +253,7 @@ class Handler:
                 target_positions=routing.target_positions,
             ) for adj, node_type in zip(*unbatch_adj(remove_route_nodes(adj, node_type), batch[node_type != 3], node_type[node_type != 3], self.batch_size_collect)) ])
         else:
-            switch_positions = routing.placement_positions[th.randint(0, routing.placement_positions.shape[0], (self.batch_size_collect,))]
+            switch_positions = routing.placement_positions[th.zeros((self.batch_size_collect,), dtype=th.int, device=self.device)] #th.randint(0, routing.placement_positions.shape[0], (self.batch_size_collect,))]
             
         new_route_id = th.empty(0, dtype=th.int, device=self.device)
         new_type0 = th.empty(0, dtype=th.int, device=self.device)
@@ -223,7 +264,7 @@ class Handler:
         node_type_each_step = [node_type]
         routes_two_steps_each_step = []
         routes_three_steps_each_step = []
-        route_id_each_step = [route_id]
+        route_id_each_step = [route_id % route_id_offset]
         spectral_features_each_step = []
         switch_positions_each_step = [switch_positions]
         switch_expansion_true_each_step = []
@@ -238,7 +279,8 @@ class Handler:
         for i in range(depth_episode):
             ( adj, batch, switch_expansion, switch_expansion_with_isolated_nodes, node_type, route_id, new_route_id,
             new_type0, reward, log_prob, value, switch_positions, routes_two_steps, routes_three_steps, chosen_routes,
-            chosen_placement, chosen_placement_with_isolated_nodes, spectral_features, state ) = self.expand(
+            chosen_placement, chosen_placement_with_isolated_nodes, spectral_features, state, wirelength, routelength
+            ) = self.expand(
                 i == depth_episode-1,
                 adj,
                 routing,
@@ -273,7 +315,6 @@ class Handler:
             routes_two_steps_each_step.append(routes_two_steps)
             routes_three_steps_each_step.append(routes_three_steps)
             route_id_each_step.append(route_id % route_id_offset) # A bit dirty, we reuse the route id used for route construction as a signal for later           
-            
             if self.predict_placement:
                 chosen_placement_true_each_step.append(chosen_placement_with_isolated_nodes)
             
@@ -296,7 +337,7 @@ class Handler:
                 
                 generated_samples.append(sample)
             
-            return generated_samples, reward_each_step[-1]
+            return generated_samples, wirelength, routelength, reward
         else:
             return ( batch_each_step[:-1],
                      adj_each_step[:-1],
@@ -369,7 +410,7 @@ class Handler:
         edge_index_to_predict = th.cat([
                                     routes_two_steps.reshape(-1, 2),
                                     routes_three_steps.reshape(-1, 2)
-                                ], dim=0).t()        
+                                ], dim=0).t()
         
         state = th.zeros(node_type.size(0), 1, device=self.device) # Non-expanded switches get state 0
         state[new_type0[::2], 0] = 1 # One of the children gets 1 and the other -1
@@ -452,20 +493,19 @@ class Handler:
             switch_expansion[chosen_idx] = 2
         
         switch_probs = switch_pred[switch_expansion == 2, 0] # Extract predictions for expanded nodes (one per sample)
-                                                             # We keep probs for switches even if they are disconnected
+                                                             # We keep probs for switches even if they are disconnected             
              
+                
         # Route selection
         n = node_type.size(0)
         
         # Map edge to its prediction index in the tensor
         edge_id_to_edge_num = edge_index_to_num(expanded_edge_index, n)
-        edge_num_to_num_in_pred = edge_index_to_num(edge_index_to_predict, n)
         
         # Compute the predicted logit for each possiblity for each route to predict as mean(pred of edges composing it)
-        two_step_logits = compute_route_score(routes_two_steps, n, edge_num_to_num_in_pred, route_edge_pred)
-        three_step_logits = compute_route_score(routes_three_steps, n, edge_num_to_num_in_pred, route_edge_pred)
+        two_step_logits = compute_route_score(routes_two_steps, n, edge_id_to_edge_num, route_edge_pred)
+        three_step_logits = compute_route_score(routes_three_steps, n, edge_id_to_edge_num, route_edge_pred)
 
-        
         # Choose a route for each group
         if edge_index_to_predict.numel() > 0:
             # Reshape probabilities to group them
@@ -486,7 +526,7 @@ class Handler:
             else:
                 # Sample from softmax distribution row-wise
                 chosen_routes = th.multinomial(grouped_probs, num_samples=1).squeeze(1)
-        
+                
             # Extract choices for routes
             chosen_edge_index, route_selection_probs, route_selection_batch, edge_selection = extract_route_choices(
                                                                                                     chosen_routes,
@@ -505,6 +545,8 @@ class Handler:
             edge_selection = th.ones(expanded_edge_index.size(1), device=self.device)
             chosen_routes = th.empty(0, dtype=th.long, device=self.device)
         
+        
+        
         # Build new sparse adjacency matrix following choice for routes
         adj = SparseTensor.from_edge_index(
             expanded_edge_index[:, edge_selection == 1],
@@ -514,7 +556,7 @@ class Handler:
         
         # get placement (only if the model predicts it, here we also predict for isolated nodes)
         if self.predict_placement:
-            children_switches_mask_with_isolated_nodes = (state.squeeze(1) != 0) # Only children of expansion can be moved
+            children_switches_mask = (state.squeeze(1) != 0) # Only children of expansion can be moved
         
             if test:
                 # Greedy selection per switch
@@ -522,30 +564,69 @@ class Handler:
             else:
                 # Sample from softmax for each row
                 chosen_placement = th.multinomial(switch_pred[:, 1:], num_samples=1).squeeze(1)
-                
             placement_probs = switch_pred[th.arange(switch_pred.size(0), device=switch_pred.device), chosen_placement + 1]
             
+            
+        
+        # Compute log probs for the action
+        # --- switch log probs ---
+        if not last_step_flag:
+            switch_log_prob = th.log(switch_probs)
+        else:
+            switch_log_prob = th.zeros(self.batch_size_collect, device=switch_probs.device)
+        
+        # --- route selection log probs ---
+        route_log_prob = scatter(
+            th.log(route_selection_probs),
+            route_selection_batch,
+            dim=0,
+            dim_size=self.batch_size_collect,
+            reduce='sum'
+        )
+        
+        
+        # --- placement log probs ---
+        if self.predict_placement:
+            placement_batch = batch[node_type == 0]
+            
+            placement_log_prob = scatter(
+                th.log(placement_probs[children_switches_mask]),
+                placement_batch[children_switches_mask],
+                dim=0,
+                dim_size=self.batch_size_collect,
+                reduce='sum'
+            )
+        else:
+            placement_log_prob = th.zeros(self.batch_size_collect, device=switch_probs.device)
+            
+        # --- stack all three components ---
+        all_log_probs = th.stack([switch_log_prob, route_log_prob, placement_log_prob], dim=1)  # [B,3]
+        
+        # --- compute log prob ---
+        log_prob = all_log_probs.sum(dim=1)  # [B]
+        # = log( product(switch_expansion, selection_route1, selection_route2, ..., placement1, placement2, ...) )
+        
+        
+        
         # Remove disconnected switches and route nodes
         adj, nodes_kept = remove_isolated_nodes(adj, node_type)
         switch_kept = th.isin(th.nonzero(node_type == 0, as_tuple=True)[0], nodes_kept)
-        
-        node_type_with_isolated_nodes = node_type
         node_type = node_type[nodes_kept]
-        
-        batch_with_isolated_nodes = batch
         batch = batch[nodes_kept]
         
-        switch_expansion_with_isolated_nodes = switch_expansion
+        switch_expansion_with_isolated_nodes = switch_expansion # Necessary for when pushing to the replay buffer, as the model is trained on the whole graph before removing isolated nodess
         switch_expansion = switch_expansion[switch_kept]
         
-        chosen_placement_with_isolated_nodes = chosen_placement
+        chosen_placement_with_isolated_nodes = chosen_placement # Same
         chosen_placement = chosen_placement[switch_kept]
         
-        state_with_isolated_nodes = state
+        state_with_isolated_nodes = state # Same
         state = state[switch_kept]
+        
         switch_positions = switch_positions[switch_kept]
-        switch_pred = switch_pred[switch_kept]
         route_id = route_id[nodes_kept]
+        
+        
         
         # Get reward
         # get placement (only if it is done using an algorithm, here we ignore isolated nodes)
@@ -565,45 +646,17 @@ class Handler:
         else:
             switch_positions[children_switches_mask] = routing.placement_positions[chosen_placement[children_switches_mask]]
         
+        
         # Once we have the routing / placement, compute reward and probability for the chosen action
         if last_step_flag:
-            wirelength, routelength = routing.get_wirelength(adj, node_type, switch_positions, batch)
-            reward = -(wirelength + 0.5*routelength) # Minus sign because we want to minimize the wirelength
+            # Wirelength and routelength
+            wirelength, routelength = routing.get_wirelength(adj, node_type, switch_positions, batch, test)
+            reward = -routelength #-(wirelength + 0.5*routelength) # Minus sign because we want to minimize the wirelength
         else:
+            wirelength = 0
+            routelength = 0
             reward = th.zeros(self.batch_size_collect, dtype=th.float, device=batch.device)
         
-        # Compute log probs
-        # --- switch log probs ---
-        if not last_step_flag:
-            switch_log_prob = th.log(switch_probs)
-        else:
-            switch_log_prob = th.zeros(self.batch_size_collect, device=switch_probs.device)
-        
-        # --- route selection log probs ---
-        route_log_prob = th.zeros(self.batch_size_collect, device=route_selection_probs.device)
-        route_log_prob.scatter_add_(0, route_selection_batch, th.log(route_selection_probs))
-        
-        # --- placement log probs ---
-        if self.predict_placement:
-            placement_batch = batch_with_isolated_nodes[node_type_with_isolated_nodes == 0]
-            placement_log_prob = th.zeros(self.batch_size_collect, device=self.device)
-            placement_log_prob.scatter_add_(0, placement_batch[children_switches_mask_with_isolated_nodes], th.log(placement_probs[children_switches_mask_with_isolated_nodes]))
-        else:
-            placement_log_prob = th.zeros(self.batch_size_collect, device=switch_probs.device)
-        
-        # --- stack all three components ---
-        all_log_probs = th.stack([switch_log_prob, route_log_prob, placement_log_prob], dim=1)  # [B,3]
-        
-        # --- build a mask to ignore components when flags are off ---
-        mask = th.ones(3, device=self.device)
-        if last_step_flag:
-            mask[0] = 0  # ignore switch
-        if not self.predict_placement:
-            mask[2] = 0  # ignore placement
-        
-        # --- apply mask and compute log prob ---
-        log_prob = (all_log_probs * mask).sum(dim=1)  # [B]
-        # = log( product(switch_expansion, selection_route1, selection_route2, ..., placement1, placement2, ...) )
         
         # Construct the new routing for next step
         # Expand the chosen node
@@ -616,7 +669,7 @@ class Handler:
                                                                                                 switch_positions,
                                                                                                 adj
                                                                                             )
-        
+ 
         return ( adj,
                  batch,
                  switch_expansion, 
@@ -635,5 +688,7 @@ class Handler:
                  chosen_placement if self.predict_placement else None,
                  chosen_placement_with_isolated_nodes if self.predict_placement else None,
                  spectral_features,
-                 state_with_isolated_nodes
+                 state_with_isolated_nodes,
+                 wirelength,
+                 routelength
                )

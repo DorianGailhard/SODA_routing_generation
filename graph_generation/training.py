@@ -3,6 +3,8 @@ import torch.distributed as dist
 from pathlib import Path
 from time import time
 
+import matplotlib.pyplot as plt
+
 import pickle
 
 from hydra.core.hydra_config import HydraConfig
@@ -11,8 +13,6 @@ from matplotlib.figure import Figure
 import wandb
 
 import torch.nn as nn
-from torch.optim import AdamW
-
 
 from .replay_buffer import ReplayBuffer
 from .visualization import draw_styled_network
@@ -89,15 +89,24 @@ class Trainer:
         
         
         # Optimizer
-        params = list(self.actor_model.parameters())
+        param_groups = [{
+                "params": self.actor_model.parameters(),
+                "lr": cfg.training.actor_lr,
+            }]
         
         if self.sign_net is not None:
-            params += list(self.sign_net.parameters())
-            
+            param_groups.append({
+                "params": self.sign_net.parameters(),
+                "lr": cfg.training.actor_lr,
+            })
+        
         if self.critic_model is not None:
-            params += list(self.critic_model.parameters())
-
-        self.optimizer = AdamW(params, cfg.training.lr)
+            param_groups.append({
+                "params": self.critic_model.parameters(),
+                "lr": cfg.training.critic_lr, # Different learning rate for the critic
+            })
+        
+        self.optimizer = th.optim.AdamW(param_groups, weight_decay=0.)
         self.policy_optimizer = policy_optimizer # RL algorithm (PPO, REINFORCE, ...)
         
         # Replay buffer
@@ -237,7 +246,7 @@ class Trainer:
                 
             if new_collection_flag.item() == 1:
                 if self.rank == 0:
-                    print(f"KL divergence between old and new policy too high, collecting new trajectories. Step {self.step}.")
+                    print("KL divergence between old and new policy too high, collecting new trajectories.")
                 i_collect_buffer = -1
             
             
@@ -308,18 +317,17 @@ class Trainer:
         self.replay_buffer.collate()
 
     def run_step(self):
-        logs = {}
         accumulation_steps = self.cfg.replay_buffer.n_gradient_accumulation_steps
         approx_kl = 0.
     
         self.optimizer.zero_grad()  # reset grads before accumulation
     
         for i in range(accumulation_steps):
-            batch, old_values, old_log_probs, advantages, returns = self.replay_buffer.sample()
+            batch_id, old_values, old_log_probs, advantages, returns, returns_std = self.replay_buffer.sample()
         
             # Evaluate policy for the sampled batch
-            new_log_probs, new_values, entropy, switch_logits, grouped_logits, placement_logits = self.handler.evaluate_sample(
-                self.routing, batch, self.actor_model, self.critic_model, self.sign_net
+            new_log_probs, new_values, entropy_expansion, entropy_route, entropy_placement, switch_logits, grouped_logits, placement_logits, logs = self.handler.evaluate_sample(
+                self.routing, batch_id, self.actor_model, self.critic_model, self.sign_net
             )
         
             kwargs = {
@@ -327,21 +335,20 @@ class Trainer:
                 "values": new_values,
                 "old_values": old_values,
                 "advantages": advantages,
-                "entropy": entropy,
+                "entropy_expansion": entropy_expansion,
+                "entropy_route": entropy_route,
+                "entropy_placement": entropy_placement
             }
         
-            batch_loss, logs = self.policy_optimizer(
-                self.step, returns, new_log_probs, **kwargs
+            batch_loss, optimizer_logs = self.policy_optimizer(
+                self.step, returns, new_log_probs, switch_logits, grouped_logits, placement_logits, **kwargs
             )
             
-            # Add regularization
-            reg_loss = self.cfg.training.regularization_logits * (
-                th.mean(switch_logits**2)
-                + th.mean(grouped_logits**2)
-                + th.mean(placement_logits**2)
-            )
+            logs |= optimizer_logs
             
-            batch_loss += reg_loss
+            # Add metrics for returns
+            logs["returns_mean"] = returns.mean().item() * returns_std # Unnormalize
+            logs["returns_std"] = returns_std
             
             # Add metrics for logits
             logs["switch_logit_abs_max"] = switch_logits.abs().max().item()
@@ -400,13 +407,12 @@ class Trainer:
         """Compute metrics on the generated samples and save them."""
         print(f"Running validation at {self.step} steps.")
         
-        
         self.actor_model.eval()
         
         if self.critic_model is not None:
             self.critic_model.eval()
         
-        generated_samples, rewards = self.handler.collect_trajectory(
+        generated_samples, wirelength, routelength, reward = self.handler.collect_trajectory(
             routing=self.routing,
             actor_model=self.actor_model,
             critic_model=self.critic_model,
@@ -435,18 +441,29 @@ class Trainer:
             
         # Sample plots
         routing = generated_samples[0]
-        test_results["example"] = draw_styled_network(routing["floorplan_size"], routing["blockages_positions"], routing["blockages_dimensions"], routing["graph"])
-        test_results["reward_for_example"] = rewards[0].item()
+        
+        fig = draw_styled_network(routing["floorplan_size"], routing["blockages_positions"], routing["blockages_dimensions"], routing["graph"])
+        test_results["example"] = fig
+        plt.close(fig)
+        
+        test_results["wirelength_for_example"] = wirelength[0].item()
+        test_results["routelength_for_example"] = routelength[0].item()
+        test_results["reward_for_example"] = reward[0].item()
+        
+        test_results["wirelength_mean"] = wirelength[0].mean().item()
+        test_results["routelength_mean"] = routelength[0].mean().item()
+        test_results["reward_mean"] = reward[0].mean().item()
         
         # Log results
         self.log({"test": test_results})
 
         # Save results
-        test_dir = self.output_dir / "test"
-        test_dir.mkdir(exist_ok=True)
-        test_file = test_dir / f"step_{self.step}.pkl"
-        with open(test_file, "wb") as f:
-            pickle.dump(test_results, f)
+        if self.cfg.training.save_checkpoint:
+            test_dir = self.output_dir / "test"
+            test_dir.mkdir(exist_ok=True)
+            test_file = test_dir / f"step_{self.step}.pkl"
+            with open(test_file, "wb") as f:
+                pickle.dump(test_results, f)
         
     def log(self, log_dict: dict, prefix: str = "", indent: int = 0):
         """Logs an arbitrarily nested dict to the console and wandb."""

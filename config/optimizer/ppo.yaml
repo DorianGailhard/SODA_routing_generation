@@ -5,7 +5,9 @@ parameters:
   clip_epsilon: 0.2
   value_coef: 0.5
   entropy_coef: 0.01
-  entropy_decay_rate: 1 # no decay
-  
+  entropy_decay_rate: 1. # no decay
+
   clip_value_loss: False
   normalize_advantages: True
+  
+  warm_up: 2_000 # 5000 steps where only the critic is trained

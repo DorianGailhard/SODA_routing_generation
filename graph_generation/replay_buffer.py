@@ -1,7 +1,6 @@
 import torch as th
 from torch_geometric.typing import SparseTensor
 import math
-from itertools import chain
 
 class ReplayBuffer:
     def __init__(self, batch_size_collect, batch_size_eval, critic_target, gamma=0.99, lambda_=0.95):
@@ -36,9 +35,15 @@ class ReplayBuffer:
         self.batch_size_eval = batch_size_eval
         
         # --- Running stats for reward normalization ---
-        self.rewards_mean = 0.0
-        self.rewards_var = 1.0
-        self.rewards_count = 0
+        self.returns_mean = 0.0
+        self.returns_var = 1.0
+        self.returns_count = 0
+        
+        # Minibatching
+        self.i = 0
+        self.random_order = None
+        self.num_batches = 0
+        
 
     def push(self,
              batch,
@@ -87,26 +92,45 @@ class ReplayBuffer:
         """
         device = self.node_type[0].device
         
-        # --- Update running mean/std for rewards ---
-        flat_rewards_list = list(chain.from_iterable(self.rewards))
-        self.update_running_stats(th.cat(flat_rewards_list))
-        
         # --- Compute returns and advantages ---
         rewards, values, log_probs = self.rewards, self.values, self.log_probs
         self.rewards, self.values, self.log_probs = [], [], []
         
         for reward, value, log_prob in zip(rewards, values, log_probs):
-            rewards_stacked = th.stack(reward, dim=0)        # [T, B]
-            values_stacked = th.stack(value, dim=0)          # [T, B]
-            log_probs_stacked = th.stack(log_prob, dim=0)    # [T, B]
+            rewards_stacked = th.stack(reward, dim=0)      # [T, B]
+            values_stacked = th.stack(value, dim=0)        # [T, B]
+            log_probs_stacked = th.stack(log_prob, dim=0)  # [T, B]
             
             T, B = rewards_stacked.shape
             
-            # --- Normalize rewards ---
-            rewards_stacked = (rewards_stacked - self.rewards_mean) / (math.sqrt(self.rewards_var) + 1e-8)
+            # --- Compute running stats for returns, using a discounted sum i.e. Monte-Carlo returns ---
+            discounts = self.gamma ** th.arange(T, device=device, dtype=rewards_stacked.dtype)
+            mc_returns = th.flip(
+                th.cumsum(th.flip(rewards_stacked * discounts.unsqueeze(1), dims=[0]), dim=0),
+                dims=[0]
+            ) / discounts.unsqueeze(1)
             
-            # ----- GAE -----
-            if self.critic_target == 'gae':
+            self.update_running_stats(mc_returns.flatten())
+            
+            # ----- Monte Carlo -----
+            if self.critic_target == 'monte_carlo':
+                self.returns.append(mc_returns.flatten())
+    
+            # --- Append training signals ---
+            self.rewards.append(rewards_stacked.flatten())
+            self.log_probs.append(log_probs_stacked.flatten())
+            self.values.append(values_stacked.flatten())
+            
+        # ----- GAE -----
+        # Compute GAEs after having computed the running stats
+        if self.critic_target == 'gae':
+            for reward, value in zip(rewards, values):
+                rewards_stacked = th.stack(reward, dim=0) / (math.sqrt(self.returns_var) + 1e-8)      # [T, B]
+                values_stacked = th.stack(value, dim=0)                                               # [T, B]
+                log_probs_stacked = th.stack(log_prob, dim=0)                                         # [T, B]
+                
+                T, B = rewards_stacked.shape
+                
                 next_values = th.cat([values_stacked[1:], th.zeros(1, B, device=device)], dim=0)
                 deltas = rewards_stacked + self.gamma * next_values - values_stacked
                 
@@ -123,32 +147,25 @@ class ReplayBuffer:
                 
                 returns = advantages + values_stacked
                 
-            elif self.critic_target == 'monte_carlo':
-                # ----- Monte Carlo -----
-                discounts = self.gamma ** th.arange(T, device=device, dtype=rewards_stacked.dtype)
-                
-                returns = th.flip(
-                    th.cumsum(th.flip(rewards_stacked * discounts.unsqueeze(1), dims=[0]), dim=0),
-                    dims=[0]
-                ) / discounts.unsqueeze(1)
-                advantages = returns - values_stacked
-    
-            # --- Append training signals ---
-            self.rewards.append(rewards_stacked.reshape(-1))
-            self.log_probs.append(log_probs_stacked.reshape(-1))
-            self.values.append(values_stacked.reshape(-1))
-            self.advantages.append(advantages.reshape(-1))
-            self.returns.append(returns.reshape(-1))
+                # --- Append training signals ---
+                self.returns.append(returns.flatten())
+                self.advantages.append(advantages.flatten())
+        
         
         # --- Collate RL signals ---
         self.rewards = th.cat(self.rewards)
         self.log_probs = th.cat(self.log_probs)
         self.values = th.cat(self.values)
-        self.advantages = th.cat(self.advantages)
-        self.returns = th.cat(self.returns)
         self.last_step_flag = th.cat(self.last_step_flag)
         
-
+        if self.critic_target == 'monte_carlo':
+            self.returns = ( th.cat(self.returns)) / (math.sqrt(self.returns_var) + 1e-8) # Normalize the returns
+            self.advantages = self.returns - self.values
+            
+        elif self.critic_target == 'gae':
+            self.returns = th.cat(self.returns)
+            self.advantages = th.cat(self.advantages)
+            
         # --- Collate environment states ---
         # --- Compute node offsets ---
         num_nodes_per_graph = th.tensor([nt.size(0) for nt in self.node_type], device=device)
@@ -204,7 +221,9 @@ class ReplayBuffer:
         self.switch_expansion_true = th.cat(self.switch_expansion_true, dim=0)
         self.chosen_placement_true = th.cat(self.chosen_placement_true, dim=0)
         self.state = th.cat(self.state, dim=0)
-
+        
+        # Minibatching
+        self.num_batches = int(self.batch.max().item() + 1)
         
     def sample(self):
         """
@@ -212,11 +231,15 @@ class ReplayBuffer:
         return a dictionary along with the corresponding RL signals.
         """
         device = self.batch.device
-        num_batches = int(self.batch.max().item() + 1)
+        
+        # --- Randomly reorder batches ---
+        if self.random_order is None or self.i == self.num_batches // self.batch_size_eval:
+            self.random_order = th.randperm(self.num_batches, device=device)
+            self.i = 0
     
-        # --- Randomly sample batch indices using torch ---
-        selected_batches, _ = th.randperm(num_batches, device=device)[: self.batch_size_eval].sort()
-
+        selected_batches, _ = self.random_order[self.i * self.batch_size_eval : (self.i+1) * self.batch_size_eval].sort()
+        self.i += 1
+        
         # --- Node masks ---
         mask_nodes = th.isin(self.batch, selected_batches)
         mask_nodes_type0 = mask_nodes[self.node_type == 0]
@@ -226,7 +249,7 @@ class ReplayBuffer:
         id_remapped[mask_nodes] = th.arange(mask_nodes.sum(), device=device, dtype=th.long)
     
         # --- Create contiguous batch IDs for selected graphs ---
-        old_to_new_batch = th.full((num_batches,), -1, device=device, dtype=th.long)
+        old_to_new_batch = th.full((self.num_batches,), -1, device=device, dtype=th.long)
         old_to_new_batch[selected_batches] = th.arange(len(selected_batches), device=device)
     
         # --- Subset and remap tensors ---
@@ -238,7 +261,7 @@ class ReplayBuffer:
         chosen_place_sub = self.chosen_placement_true[mask_nodes_type0]
         state_sub = self.state[mask_nodes_type0]
     
-        # Remap routes efficiently (vectorized)
+        # Remap routes
         routes_mask = th.isin(self.batch[self.routes_two_steps[:, 0, 0]], selected_batches)
         
         routes_two_sub = id_remapped[self.routes_two_steps[routes_mask]]
@@ -278,7 +301,7 @@ class ReplayBuffer:
             "chosen_placement_true": chosen_place_sub,
             "state": state_sub,
             "last_step_flag": last_step_sub
-        }, values_sub, log_probs_sub, advantages_sub, returns_sub
+        }, values_sub, log_probs_sub, advantages_sub, returns_sub, (math.sqrt(self.returns_var) + 1e-8) # var is useful for logging
     
     
     def update_running_stats(self, x):
@@ -292,20 +315,40 @@ class ReplayBuffer:
         batch_var = x.var(unbiased=False)
     
         # Combine existing stats with batch stats
-        delta = batch_mean - self.rewards_mean
+        delta = batch_mean - self.returns_mean
     
-        new_count = self.rewards_count + batch_count
-        new_mean = self.rewards_mean + delta * batch_count / new_count
+        new_count = self.returns_count + batch_count
+        new_mean = self.returns_mean + delta * batch_count / new_count
     
-        m_a = self.rewards_var * self.rewards_count
+        m_a = self.returns_var * self.returns_count
         m_b = batch_var * batch_count
-        M2 = m_a + m_b + delta**2 * self.rewards_count * batch_count / new_count
+        M2 = m_a + m_b + delta**2 * self.returns_count * batch_count / new_count
     
         new_var = M2 / new_count
     
-        self.rewards_mean = new_mean
-        self.rewards_var = new_var
-        self.rewards_count = new_count
+        self.returns_mean = new_mean
+        self.returns_var = new_var
+        self.returns_count = new_count
 
     def clear(self):
-        self.__init__(self.batch_size_collect, self.batch_size_eval, self.critic_target, self.gamma, self.lambda_)
+        # --- Lists for environment states ---
+        self.batch = []
+        self.adj = []
+        self.node_type = []
+        self.routes_two_steps = []
+        self.routes_three_steps = []
+        self.route_id = []
+        self.spectral_features = []
+        self.switch_positions = []
+        self.switch_expansion_true = []
+        self.chosen_routes = []
+        self.chosen_placement_true = []
+        self.state = []
+        
+        # --- Scalars/tensors for RL training signals ---
+        self.rewards = []
+        self.log_probs = []
+        self.values = []
+        self.advantages = []
+        self.returns = []
+        self.last_step_flag = []

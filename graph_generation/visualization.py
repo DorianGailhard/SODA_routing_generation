@@ -6,34 +6,24 @@ from matplotlib.patches import FancyArrowPatch
 
 import numpy as np
 
-def draw_styled_network(floorplan_size, blockages_positions, blockages_dimensions, graph):
+def draw_styled_network(floorplan_size, blockages_positions, blockages_dimensions, graph, fig_size=15):
     """
     Visualize EDA floorplan with blockages and network graph.
-    
-    Parameters:
-    -----------
-    floorplan_size : tuple
-        (width, height) of the floorplan
-    blockages_positions : list of tuples
-        [(x, y), ...] positions of blockages
-    blockages_dimensions : list of tuples
-        [(width, height), ...] dimensions of blockages
-    graph : networkx.DiGraph
-        NetworkX graph with node attributes:
-        - .x, .y: position coordinates
-        - .T: type (0=switch, 1=initiator, 2=target)
     """
     
     # Calculate figure size based on floorplan aspect ratio
     floorplan_width, floorplan_height = floorplan_size
     aspect_ratio = floorplan_width / floorplan_height
-    if aspect_ratio >= 1:
-        figsize = (20, 20 / aspect_ratio)
-    else:
-        figsize = (20 * aspect_ratio, 20)
     
-    # Create figure and axis
-    fig, ax = plt.subplots(figsize=figsize)
+    # Adjusted figsize to accommodate the side panel (extra width)
+    if aspect_ratio >= 1:
+        figsize = (fig_size * 1.4, fig_size / aspect_ratio)
+    else:
+        figsize = (fig_size * aspect_ratio * 1.4, fig_size)
+    
+    # Create figure with two subplots: Main floorplan and Info panel
+    fig, (ax, ax_info) = plt.subplots(1, 2, figsize=figsize, 
+                                      gridspec_kw={'width_ratios': [2.5, 1]})
     
     # Set floorplan bounds
     ax.set_xlim(0, floorplan_width)
@@ -45,155 +35,116 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
         width, height = dims
         name = f"Blockage{i}"
         
-        # Create rectangle with light blue background and black border
         rect = patches.Rectangle(
             (x, y), width, height,
-            linewidth=1,
-            edgecolor='black',
-            facecolor='lightblue',
-            alpha=0.7
+            linewidth=1, edgecolor='black', facecolor='lightblue', alpha=0.7, zorder=-1
         )
         ax.add_patch(rect)
         
-        # Calculate optimal font size to fit both width and height constraints
-        # Get the current axis dimensions in display coordinates
+        # Calculate font size for blockages
         bbox = ax.get_window_extent()
-        ax_width_pixels = bbox.width
-        ax_height_pixels = bbox.height
+        pixels_per_unit_x = bbox.width / floorplan_width
+        pixels_per_unit_y = bbox.height / floorplan_height
+        font_size = min(width * pixels_per_unit_x / (len(name) * 0.8), height * pixels_per_unit_y) * 0.9
         
-        # Calculate pixels per unit in both directions
-        pixels_per_unit_x = ax_width_pixels / floorplan_width
-        pixels_per_unit_y = ax_height_pixels / floorplan_height
-        
-        # Calculate blockage size in pixels
-        blockage_width_pixels = width * pixels_per_unit_x
-        blockage_height_pixels = height * pixels_per_unit_y
-        
-        # Estimate font size based on text width and height constraints
-        # Rough estimates: character width ≈ 0.8 * font_size, character height ≈ 1.0 * font_size
-        text_length = len(name)
-        
-        # Font size constrained by width
-        font_size_width = blockage_width_pixels / (text_length * 0.8) if text_length > 0 else blockage_width_pixels
-        
-        # Font size constrained by height
-        font_size_height = blockage_height_pixels  # Leave some margin
-        
-        # Use the smaller constraint to ensure text fits
-        font_size = min(font_size_width, font_size_height) * 0.9
-        
-        # Add text label centered in the blockage
-        text_x = x + width / 2
-        text_y = y + height / 2
-        
-        ax.text(
-            text_x, text_y, name,
-            ha='center', va='center',
-            fontsize=font_size,
-            fontweight='bold',
-            color='white',
-            fontfamily='sans-serif',
-            zorder=1
-        )
+        ax.text(x + width / 2, y + height / 2, name, ha='center', va='center',
+                fontsize=font_size, fontweight='bold', color='white', zorder=1)
     
-    # Extract node positions and properties from graph
+    # Extract node positions and properties
     pos = {}
     node_colors = {}
     node_shapes = {}
     switch_nodes = []
+    switch_pos = []
     
     for node in graph.nodes():
-        # Get position from node attributes
-        x = graph.nodes[node].get('x', 0)
-        y = graph.nodes[node].get('y', 0)
+        nx_val = graph.nodes[node].get('x', 0)
+        ny_val = graph.nodes[node].get('y', 0)
         node_type = graph.nodes[node].get('T', 0)
-        
-        pos[node] = (x, y)
+        pos[node] = (nx_val, ny_val)
         
         if node_type == 0:  # Switch
-            node_colors[node] = 'yellow'
-            node_shapes[node] = 'o'
-            switch_nodes.append(node)
-        elif node_type == 1:  # Initiator
-            node_colors[node] = 'brown'
-            node_shapes[node] = 's'
-        elif node_type == 2:  # Target
-            node_colors[node] = 'brown'
-            node_shapes[node] = 's'
+            node_colors[node] = 'yellow'; node_shapes[node] = 'o'
+            switch_nodes.append(node); switch_pos.append((nx_val, ny_val))
+        elif node_type == 1 or node_type == 2:  # Initiator or Target
+            node_colors[node] = 'brown'; node_shapes[node] = 's'
     
-    # Draw edges
+    # Draw edges via your custom Manhattan function
     draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, blockages_dimensions)
     
-    # Separate nodes by shape for different drawing calls
-    square_nodes = [node for node in graph.nodes() if node_shapes.get(node) == 's']
-    circle_nodes = [node for node in graph.nodes() if node_shapes.get(node) == 'o']
-    
-    # Draw square nodes (initiators and targets)
-    if square_nodes:
-        square_pos = {node: pos[node] for node in square_nodes}
-        square_colors = [node_colors[node] for node in square_nodes]
-        nx.draw_networkx_nodes(
-            graph, square_pos, 
-            nodelist=square_nodes,
-            node_color=square_colors,
-            node_shape='s',
-            node_size=200,
-            alpha=1,
-            edgecolors='black'
-        )
-    
-    # Draw circle nodes (switches)
-    if circle_nodes:
-        circle_pos = {node: pos[node] for node in circle_nodes}
-        circle_colors = [node_colors[node] for node in circle_nodes]
-        nx.draw_networkx_nodes(
-            graph, circle_pos,
-            nodelist=circle_nodes, 
-            node_color=circle_colors,
-            node_shape='o',
-            node_size=200,
-            alpha=1,
-            edgecolors='black'
-        )
+    # Draw nodes by shape
+    for shape, nodes in [('s', [n for n in graph.nodes() if node_shapes.get(n) == 's']),
+                         ('o', [n for n in graph.nodes() if node_shapes.get(n) == 'o'])]:
+        if nodes:
+            nx.draw_networkx_nodes(graph, {n: pos[n] for n in nodes}, nodelist=nodes,
+                                   node_color=[node_colors[n] for n in nodes], node_shape=shape,
+                                   node_size=200, alpha=1, edgecolors='black', ax=ax)
         
     # Draw node labels
-    for node, (x, y) in pos.items():
-        ax.annotate(
-            graph.nodes[node]['label'],
-            xy=(x, y),
-            xytext=(7, -7),  # Offset in screen points (x=right, y=up)
-            textcoords='offset points',
-            ha='left',
-            va='top',
-            fontsize=8,
-            bbox=dict(
-                facecolor='white',
-                edgecolor='black',
-                alpha=0.8,
-                boxstyle='round,pad=0.2'
-                )
-        )
+    for node, (nx_val, ny_val) in pos.items():
+        ax.annotate(graph.nodes[node]['label'], xy=(nx_val, ny_val), xytext=(7, -7),
+                    textcoords='offset points', ha='left', va='top', fontsize=8,
+                    bbox=dict(facecolor='white', edgecolor='black', alpha=0.8, boxstyle='round,pad=0.2'),
+                    zorder=2)
     
     # Draw X marks on switch nodes
     for node in switch_nodes:
-        if node in pos:
-            x, y = pos[node]
-            ax.text(x, y, '×', ha='center', va='center', 
-                   fontsize=12, fontweight='bold', color='black')
+        nx_val, ny_val = pos[node]
+        ax.text(nx_val, ny_val, '×', ha='center', va='center', fontsize=12, fontweight='bold', zorder=2)
     
-    # Set axis properties
-    ax.set_aspect('equal')
+    # Clean main axis
+    ax.set_aspect('equal'); ax.grid(False); ax.set_facecolor('white')
+    ax.set_xticks([]); ax.set_yticks([])
     
-    # Clean interface - remove grid, labels, title and ticks
-    ax.grid(False)
-    ax.set_facecolor('white')
-    ax.set_xticks([])
-    ax.set_yticks([])
-    ax.set_xlabel('')
-    ax.set_ylabel('')
+    # --- INFO PANEL (Side Panel) ---
+    ax_info.axis('off')
     
-    scale = fig.get_size_inches()[0]  # width in inches
-    ax.set_title(f"{len(switch_nodes)} switches", fontsize=scale * 2)
+    sw_formatted = "\n".join([f"({x:.3f}, {y:.3f})" for (x, y) in switch_pos])
+
+    # Reconstruct sequential paths for each (init, target) route
+    unique_route_pairs = set()
+    for u, v in graph.edges:
+        unique_route_pairs.update(graph.edges[u, v].get("routes", []))
+    
+    route_paths_text = []
+    for pair in sorted(list(unique_route_pairs)):
+        init_name, target_name = pair
+        
+        # Subgraph of edges carrying this route
+        route_edges = [(u, v) for u, v in graph.edges if pair in graph.edges[u, v].get("routes", [])]
+        temp_sub = nx.DiGraph(route_edges)
+        
+        # Identify node IDs from labels
+        start_node = [n for n, d in graph.nodes(data=True) if d.get('label') == init_name]
+        end_node = [n for n, d in graph.nodes(data=True) if d.get('label') == target_name]
+        
+        # Use LaTeX for bolding endpoints
+        path_str = f"$\\mathbf{{{init_name}}}$"
+        
+        if start_node and end_node:
+            try:
+                sequence = nx.shortest_path(temp_sub, source=start_node[0], target=end_node[0])
+                # Add intermediate switches/route nodes
+                for n_id in sequence[1:-1]:
+                    path_str += f" $\\to$ {graph.nodes[n_id].get('label', str(n_id))}"
+                path_str += f" $\\to$ $\\mathbf{{{target_name}}}$"
+            except (nx.NetworkXNoPath, nx.NodeNotFound):
+                path_str += " $\\to$ [broken] $\\to$ " + f"$\\mathbf{{{target_name}}}$"
+        else:
+            path_str += " $\\to$ [?] $\\to$ " + f"$\\mathbf{{{target_name}}}$"
+            
+        route_paths_text.append(path_str)
+
+    info_str = (
+        f"NETLIST SUMMARY\n"
+        f"{'='*25}\n"
+        f"Total Switches: {len(switch_nodes)}\n"
+        f"Switch Coordinates:\n{sw_formatted if sw_formatted else 'None'}\n\n"
+        f"Active Route Paths:\n" + "\n".join(route_paths_text)
+    )
+    
+    ax_info.text(0, 1.0, info_str, transform=ax_info.transAxes, 
+                 fontsize=10, va='top', ha='left', family='monospace', linespacing=1.5)
     
     plt.tight_layout()
     return fig
@@ -292,7 +243,7 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
 
         # Draw line
         xs, ys = zip(*path)
-        ax.plot(xs, ys, color='black', linewidth=1.5, solid_capstyle='round', zorder=0)
+        ax.plot(xs, ys, color='black', linewidth=2, solid_capstyle='round', zorder=0)
 
         # Draw final arrow
         if len(path) >= 2:
@@ -303,9 +254,9 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
                 (x1, y1), (x2, y2),
                 arrowstyle='-|>',
                 color='black',
-                linewidth=1,
+                linewidth=2,
                 mutation_scale=30,
-                zorder=1
+                zorder=0
             )
             ax.add_patch(arrow)
 

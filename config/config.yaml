@@ -11,24 +11,24 @@ replay_buffer:
   gamma: 1.
   lambda_: 1.
 
-  kl_limit: 0.05 # When the KL divergence between old policy and new policy is
+  kl_limit: 0.04 # When the KL divergence between old policy and new policy is
   # higher than this threshold, trigger a new collection of trajectories
 
-  collect_interval: 64 # Number of gradient steps between resampling of trajectories
-  n_trajectories_collect: 2048 # Number of trajectories collected, split across GPUs ; will be rounded to the upward "per GPU" multiple
+  collect_interval: 8 # Number of gradient steps between resampling of trajectories
+  n_trajectories_collect: 256 # Number of trajectories collected, split across GPUs ; will be rounded to the upward "per GPU" multiple
   batch_size_collect_per_GPU_max: 256 # Maximum batch size when collecting trajectories, for each GPU
   
   batch_size_eval_total: 512 # Effective batch size ; will be rounded to the upward "per GPU" multiple
   batch_size_eval_per_GPU_max: 256 # Maximum batch size when training on the collected samples, for each GPU
-  
 
 training:
   placement: predicted
   depth_episode: 4
-  lr: 1e-5
+  actor_lr: 1e-5
+  critic_lr: 1e-4
   regularization_logits: 0. # 0 for no regularization
   clip_grad_norm: 0.5 # 'null' if no gradient clip
-  num_steps: 200_000 # infinite
+  num_steps: 50_000 # infinite
   log_interval: 10
   save_checkpoint: False
   resume: False # if True, resume from last checkpoint, if number, resume from that step
@@ -40,17 +40,17 @@ validation:
 actor_model:
   name: ppgn
   emb_features: 32
-  hidden_features: 128 
+  hidden_features: 128
   ppgn_features: 64
-  num_layers: 5
+  num_layers: 10
   dropout: 0.
   
 critic_model:
   name: ppgn
   emb_features: 32
-  hidden_features: 126
+  hidden_features: 128
   ppgn_features: 64
-  num_layers: 5
+  num_layers: 4
   dropout: 0.
 
 sign_net:

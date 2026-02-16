@@ -1,4 +1,5 @@
 import torch as th
+import torch.nn as nn
 from torch.nn import Dropout, Linear, Module, ModuleList
 from torch_geometric.typing import SparseTensor
 from torch_scatter import scatter
@@ -33,8 +34,6 @@ class PPGN_actor(Module):
         self.target_pos_layer = Linear(target_in_features, emb_features)
         
         self.route_id_emb_layer = PositionalEncoding(emb_features, base_freq=1e-4)
-        
-        
         self.state_condition = Linear(1, 2 * emb_features)
         self.switch_pos_layer = Linear(switch_in_features, emb_features)
         
@@ -54,6 +53,12 @@ class PPGN_actor(Module):
         # Out layers        
         self.switch_out_layer = Linear((num_layers + 1) * hidden_features, switch_out_features)
         self.edge_out_layer = Linear((num_layers + 1) * hidden_features, edge_out_features)
+        
+        nn.init.normal_(self.switch_out_layer.weight, std=0.01)
+        nn.init.zeros_(self.switch_out_layer.bias)
+        
+        nn.init.normal_(self.edge_out_layer.weight, std=0.01)
+        nn.init.zeros_(self.edge_out_layer.bias)
 
         # Dropout
         self.dropout = Dropout(dropout)
@@ -75,7 +80,7 @@ class PPGN_actor(Module):
         init_pos_emb = self.init_pos_layer(init_positions)
         target_pos_emb = self.target_pos_layer(target_positions)
         
-        #FiLM layer for conditioning on state (-1 for one child, 1 for the other and 0 for unexpanded switches)
+        # FiLM layer for conditioning on state (-1 for one child, 1 for the other and 0 for unexpanded switches)
         gamma_beta = self.state_condition(state)
         gamma, beta = gamma_beta.chunk(2, dim=-1)
         switch_pos_emb = gamma * self.switch_pos_layer(switch_positions) + beta
@@ -89,7 +94,6 @@ class PPGN_actor(Module):
             init_pos_emb,
             node_emb[node_type==1]
         ]
-        
         x_init = th.cat(x_init, dim=-1)
             
         x_init = self.dropout(x_init)
@@ -109,7 +113,7 @@ class PPGN_actor(Module):
         # Switches
         x_switch = [
             switch_pos_emb,
-            node_emb[node_type==0],
+            node_emb[node_type==0]
         ]
         
         x_switch = th.cat(x_switch, dim=-1)
@@ -128,32 +132,31 @@ class PPGN_actor(Module):
         x_route_node = self.dropout(x_route_node)
         x_route_node = self.route_node_in_mlp(x_route_node)
         
+        
         # Edges
+        # Original edges
         x_edge = [
             node_emb[edge_index[0]],
             node_emb[edge_index[1]],
             route_id_emb[edge_index[0]],
-            route_id_emb[edge_index[1]],
+            route_id_emb[edge_index[1]]
         ]
         
         x_edge = th.cat(x_edge, dim=-1)
-                
         x_edge = self.dropout(x_edge)
         x_edge = self.edge_in_mlp(x_edge)
         
         # !!!! Edges to predict found a bit below !!!!
-        
 
         # construct triangle_index
         # the indexed elements are the edges of the triangles (including self-loops)
         # for each triangle (a, b, c) the message x[a] * x[b] is sent to x[c]
         # a = (s,u), b = (u,v), c = (v,t)
-        # add self-loops
+        # add self-loops and symmetric edges
         self_loop_index = th.arange(node_emb.size(0), device=node_emb.device)[
             None, :
         ].expand(2, -1)
         edge_index_ext = th.cat([self_loop_index, edge_index], dim=1)
-        
         
         x = th.zeros(node_emb.size(0), x_init.size(1), device=x_init.device)
 
@@ -169,25 +172,21 @@ class PPGN_actor(Module):
         edge_id_to_edge_num = th.full((n * n,), -1, dtype=th.long, device=x.device)
         edge_id_to_edge_num[edge_id] = th.arange(edge_id.size(0), device=x.device)
         
-        
-        
         # Edges to predict
-        # Replace edge embedding by a special embedding when the edge needs to be predicted (not very clean, but don't know how to do it else)
+        # Replace edge embedding with a special embedding when the edge needs to be predicted (not very clean, but don't know how to do it else)
+        # Original edges
         x_edge_to_predict = [
             node_emb[edge_index_to_predict[0]],
             node_emb[edge_index_to_predict[1]],
             route_id_emb[edge_index_to_predict[0]],
-            route_id_emb[edge_index_to_predict[1]],
+            route_id_emb[edge_index_to_predict[1]]
         ]
         
         x_edge_to_predict = th.cat(x_edge_to_predict, dim=-1)
-                
         x_edge_to_predict = self.dropout(x_edge_to_predict)
         x_edge_to_predict = self.edge_to_predict_in_mlp(x_edge_to_predict)
         
         x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]] = x_edge_to_predict
-    
-        
         
 
         rowptr, col = SparseTensor.from_edge_index(
@@ -217,18 +216,16 @@ class PPGN_actor(Module):
             ]
         )
 
-
         # Layers
         num_messages = scatter(
             th.ones(triangle_index.size(1), device=x.device), triangle_index[2], dim=0
         )
         norm_factor = 1.0 / num_messages.sqrt()
-
         skip = [x]
         for layer in self.sparse_ppgn_layers:
             x = layer(x, triangle_index, norm_factor)
             skip.append(x)
-
+            
         # Skip layer
         x = th.cat(skip, dim=-1)
         x = self.dropout(x)
@@ -237,7 +234,7 @@ class PPGN_actor(Module):
         out_switch = self.switch_out_layer(x[:n][node_type == 0])
         
         if edge_index_to_predict.size(1) > 0:
-            out_edge = self.edge_out_layer(x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]])
+            out_edge = self.edge_out_layer(x[n:])
         else:
             out_edge = th.empty((0, 1), device=x.device)
             

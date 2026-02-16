@@ -30,27 +30,29 @@ class PPGN_critic(Module):
         # Embedding layers
         self.init_pos_layer = Linear(init_in_features, emb_features)
         self.target_pos_layer = Linear(target_in_features, emb_features)
+        
         self.route_id_emb_layer = PositionalEncoding(emb_features, base_freq=1e-4)
         self.state_condition = Linear(1, 2 * emb_features)
         self.switch_pos_layer = Linear(switch_in_features, emb_features)
-
-        # Input MLPs
+        
+        # In layers
         self.init_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.target_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.switch_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.route_node_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
-
-        # Edge embeddings
-        self.edge_in_mlp = MLP(4 * emb_features, [hidden_features, hidden_features])
-        self.edge_to_predict_in_mlp = MLP(4 * emb_features, [hidden_features, hidden_features])
+        self.edge_in_mlp = MLP(4 * emb_features + 2, [hidden_features, hidden_features])
+        self.edge_to_predict_in_mlp = MLP(4 * emb_features + 2, [hidden_features, hidden_features])
 
         # GNN layers
         self.sparse_ppgn_layers = ModuleList(
             [SparsePPGNLayer(hidden_features, ppgn_features) for _ in range(num_layers)]
         )
+        
+        # 
+        self.node_output = MLP(hidden_features * (num_layers + 1), [hidden_features, hidden_features])
 
         # Critic output: single scalar per graph
-        self.value_head = MLP(2 * hidden_features * (num_layers + 1), [256, 128], 1)
+        self.value_head = MLP(hidden_features, [256, 128], 1)
 
         # Dropout
         self.dropout = Dropout(dropout)
@@ -59,20 +61,20 @@ class PPGN_critic(Module):
         self,
         edge_index,
         edge_index_to_predict,
-        batch,  # batch vector indicating graph membership for each node
+        batch,
         node_type,
         route_id,
         init_positions,
         target_positions,
         switch_positions,
         node_emb,
-        state,
+        state
     ):
         # Embedding
         init_pos_emb = self.init_pos_layer(init_positions)
         target_pos_emb = self.target_pos_layer(target_positions)
         
-        #FiLM layer for conditioning on state (-1 for one child, 1 for the other and 0 for unexpanded switches)
+        # FiLM layer for conditioning on state (-1 for one child, 1 for the other and 0 for unexpanded switches)
         gamma_beta = self.state_condition(state)
         gamma, beta = gamma_beta.chunk(2, dim=-1)
         switch_pos_emb = gamma * self.switch_pos_layer(switch_positions) + beta
@@ -86,7 +88,6 @@ class PPGN_critic(Module):
             init_pos_emb,
             node_emb[node_type==1]
         ]
-        
         x_init = th.cat(x_init, dim=-1)
             
         x_init = self.dropout(x_init)
@@ -125,33 +126,63 @@ class PPGN_critic(Module):
         x_route_node = self.dropout(x_route_node)
         x_route_node = self.route_node_in_mlp(x_route_node)
         
+        
         # Edges
-        x_edge = [
+        # Original edges
+        num_orig_edges = edge_index.size(1)
+        true_direction_feature = th.tensor([1.0, 0.0], device=node_emb.device).unsqueeze(0).repeat(num_orig_edges, 1)
+        
+        x_edge_orig = [
             node_emb[edge_index[0]],
             node_emb[edge_index[1]],
             route_id_emb[edge_index[0]],
             route_id_emb[edge_index[1]],
+            true_direction_feature
         ]
         
-        x_edge = th.cat(x_edge, dim=-1)
-                
+        x_edge_orig = th.cat(x_edge_orig, dim=-1)
+        
+        # Symmetric edges
+        edge_index_rev = th.stack(
+            [edge_index[1], edge_index[0]], dim=0
+        )
+        
+        # Filter out reverse edges that already exist
+        num_nodes = node_emb.size(0)
+        
+        orig_ids = edge_index[0] * num_nodes + edge_index[1]
+        rev_ids  = edge_index_rev[0] * num_nodes + edge_index_rev[1]
+        
+        keep_mask = ~th.isin(rev_ids, orig_ids)
+        edge_index_rev = edge_index_rev[:, keep_mask]
+        
+        x_edge_rev = [
+            node_emb[edge_index_rev[0]],
+            node_emb[edge_index_rev[1]],
+            route_id_emb[edge_index_rev[0]],
+            route_id_emb[edge_index_rev[1]],
+            1 - true_direction_feature[keep_mask, :] # Highlight that this edge is not in the true direction
+        ]
+        
+        x_edge_rev = th.cat(x_edge_rev, dim=-1)
+        
+        x_edge = th.cat([x_edge_orig, x_edge_rev], dim=0)
         x_edge = self.dropout(x_edge)
         x_edge = self.edge_in_mlp(x_edge)
         
         # !!!! Edges to predict found a bit below !!!!
-        
 
         # construct triangle_index
         # the indexed elements are the edges of the triangles (including self-loops)
         # for each triangle (a, b, c) the message x[a] * x[b] is sent to x[c]
         # a = (s,u), b = (u,v), c = (v,t)
-        # add self-loops
+        # add self-loops and symmetric edges
         self_loop_index = th.arange(node_emb.size(0), device=node_emb.device)[
             None, :
         ].expand(2, -1)
-        edge_index_ext = th.cat([self_loop_index, edge_index], dim=1)
+        edge_index_ext = th.cat([self_loop_index, edge_index, edge_index_rev], dim=1)
         
-        
+        # The check
         x = th.zeros(node_emb.size(0), x_init.size(1), device=x_init.device)
 
         # Change the indices so they correspond to the indices of the graph
@@ -166,26 +197,56 @@ class PPGN_critic(Module):
         edge_id_to_edge_num = th.full((n * n,), -1, dtype=th.long, device=x.device)
         edge_id_to_edge_num[edge_id] = th.arange(edge_id.size(0), device=x.device)
         
-        
-        
         # Edges to predict
-        # Replace edge embedding by a special embedding when the edge needs to be predicted (not very clean, but don't know how to do it else)
-        x_edge_to_predict = [
+        # Replace edge embedding with a special embedding when the edge needs to be predicted (not very clean, but don't know how to do it else)
+        # Original edges
+        num_orig_edges = edge_index_to_predict.size(1)
+        true_direction_feature = th.tensor([1.0, 0.0], device=node_emb.device).unsqueeze(0).repeat(num_orig_edges, 1)
+        
+        x_edge_to_predict_orig = [
             node_emb[edge_index_to_predict[0]],
             node_emb[edge_index_to_predict[1]],
             route_id_emb[edge_index_to_predict[0]],
             route_id_emb[edge_index_to_predict[1]],
+            true_direction_feature
         ]
         
-        x_edge_to_predict = th.cat(x_edge_to_predict, dim=-1)
+        x_edge_to_predict_orig = th.cat(x_edge_to_predict_orig, dim=-1)
+        
+        # Symmetric edges
+        # Build reverse edges
+        edge_index_to_predict_rev = th.stack(
+            [edge_index_to_predict[1], edge_index_to_predict[0]], dim=0
+        )
+        
+        # Filter out reverse edges that already exist
+        num_nodes = node_emb.size(0)
+        
+        orig_ids = edge_index_to_predict[0] * num_nodes + edge_index_to_predict[1]
+        rev_ids  = edge_index_to_predict_rev[0] * num_nodes + edge_index_to_predict_rev[1]
+        
+        keep_mask = ~th.isin(rev_ids, orig_ids)
+        edge_index_to_predict_rev = edge_index_to_predict_rev[:, keep_mask]
+        
+        x_edge_to_predict_rev = [
+            node_emb[edge_index_to_predict_rev[0]],
+            node_emb[edge_index_to_predict_rev[1]],
+            route_id_emb[edge_index_to_predict_rev[0]],
+            route_id_emb[edge_index_to_predict_rev[1]],
+            1 - true_direction_feature[keep_mask, :] # Highlight that this edge is not in the true direction
+        ]
+        
+        x_edge_to_predict_rev = th.cat(x_edge_to_predict_rev, dim=-1)
                 
+        x_edge_to_predict = th.cat([x_edge_to_predict_orig, x_edge_to_predict_rev], dim=0)
         x_edge_to_predict = self.dropout(x_edge_to_predict)
         x_edge_to_predict = self.edge_to_predict_in_mlp(x_edge_to_predict)
         
-        x[edge_id_to_edge_num[edge_index_to_predict[0] * n + edge_index_to_predict[1]]] = x_edge_to_predict
-            
-            
-            
+        
+        edge_index_to_predict_full = th.cat([edge_index_to_predict, edge_index_to_predict_rev], dim=1)
+        x[edge_id_to_edge_num[edge_index_to_predict_full[0] * n + edge_index_to_predict_full[1]]] = x_edge_to_predict
+        
+
         rowptr, col = SparseTensor.from_edge_index(
             edge_index_ext, sparse_sizes=(n, n)
         ).csr()[:2]
@@ -213,32 +274,29 @@ class PPGN_critic(Module):
             ]
         )
 
-
         # Layers
         num_messages = scatter(
             th.ones(triangle_index.size(1), device=x.device), triangle_index[2], dim=0
         )
         norm_factor = 1.0 / num_messages.sqrt()
-            
         skip = [x]
         for layer in self.sparse_ppgn_layers:
             x = layer(x, triangle_index, norm_factor)
             skip.append(x)
-
+            
         # Skip layer
         x = th.cat(skip, dim=-1)
         x = self.dropout(x)
 
         # --- Critic output modification ---
+        
+        node_output = self.node_output(x[:n])
 
         # value_per_node: [n, D]
-        global_emb = global_mean_pool(x[:n], batch)                 # [G, D]
-        switch_mask = (node_type == 0)
-        switch_emb = global_mean_pool(x[:n][switch_mask], batch[switch_mask])  # [G, D]
+        global_emb = global_mean_pool(node_output, batch)
         
         # Concatenate them and run through a richer MLP head
-        graph_repr = th.cat([global_emb, switch_emb], dim=-1)
-        value_per_graph = self.value_head(graph_repr)
+        value_per_graph = self.value_head(global_emb)
 
         return value_per_graph
 
