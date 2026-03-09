@@ -15,7 +15,7 @@ replay_buffer:
   # higher than this threshold, trigger a new collection of trajectories
 
   collect_interval: 8 # Number of gradient steps between resampling of trajectories
-  n_trajectories_collect: 256 # Number of trajectories collected, split across GPUs ; will be rounded to the upward "per GPU" multiple
+  n_trajectories_collect: 2048 # Number of trajectories collected, split across GPUs ; will be rounded to the upward "per GPU" multiple
   batch_size_collect_per_GPU_max: 256 # Maximum batch size when collecting trajectories, for each GPU
   
   batch_size_eval_total: 512 # Effective batch size ; will be rounded to the upward "per GPU" multiple
@@ -44,6 +44,10 @@ actor_model:
   ppgn_features: 64
   num_layers: 10
   dropout: 0.
+  latent_map_size: 4
+  latent_channels: 64
+  kernel_sizes: [32, 16, 8, 1]
+  channel_sizes: [32, 16, 8, 1]
   
 critic_model:
   name: ppgn

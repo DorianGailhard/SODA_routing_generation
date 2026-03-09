@@ -341,7 +341,7 @@ class ManhattanDistanceCalculator_FinitePositions:
         self.width, self.height = floorplan_dim
         self.blockages_positions = blockages_positions.to(device)
         self.blockages_dimensions = blockages_dimensions.to(device)
-        self.placement_positions = placement_positions.to(device)
+        self.placement_positions = placement_positions.reshape(-1, 2).to(device) # Flatten the 2D indexing
         self.tol = tol
 
         # Build graph and precompute all distances

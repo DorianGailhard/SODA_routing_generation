@@ -9,6 +9,8 @@ from .handler_graph import expand_routing, remove_isolated_nodes
 from .handler_routes import compute_route_score, get_routes_to_predict, extract_route_choices, extract_route_selection_probs
 from .handler_utils import block_diag_sparse, remove_route_nodes, unbatch_adj, edge_index_to_num, compute_entropy
 
+from graph_generation.utils import batch_multinomial
+
 class Handler:
     """Routing generation method generating graphs by local expansion."""  
     @property
@@ -57,7 +59,7 @@ class Handler:
             )
 
         # Get prediction with new policy on this sample
-        switch_pred, route_edge_pred = actor_model(
+        switch_expansion_pred, switch_placement_pred, route_edge_pred = actor_model(
             edge_index=edge_index,
             edge_index_to_predict=edge_index_to_predict,
             batch=batch["batch"],
@@ -89,8 +91,8 @@ class Handler:
         
         
         # ----- Step 1: Switch Expansion -----
-        switch_pred = switch_pred.float() # 0 corresponds to switch expansions, other indices to the predicted positions
-        switch_expansions_probs = softmax(switch_pred[:, 0], batch["batch"][batch["node_type"] == 0]) # Normalize probs for switch expansion
+        switch_expansion_pred = switch_expansion_pred.squeeze(1)
+        switch_expansions_probs = softmax(switch_expansion_pred, batch["batch"][batch["node_type"] == 0]) # Normalize probs for switch expansion
         
         entropy_expansion = scatter(
             -switch_expansions_probs * switch_expansions_probs.clamp(min=1e-8).log(),
@@ -102,7 +104,7 @@ class Handler:
         entropy_expansion = entropy_expansion[~batch["last_step_flag"]] # Keep only for expanding steps
 
         switch_probs = switch_expansions_probs[batch["switch_expansion_true"] == 2] # Extract switch prob for the switch that was expanded
-        switch_logits = switch_pred[:, 0] # Store logits for later
+        switch_logits = switch_expansion_pred # Store logits for later
         
         
         
@@ -165,19 +167,38 @@ class Handler:
         entropy_placement = None
         
         if self.predict_placement:
-            placement_probs = F.softmax(switch_pred[:, 1:], dim=1) # Normalize probs for placement
-            logs["placement_std_max"] = switch_pred[:,1:].std(dim=0).max().item()
+            print(switch_placement_pred[:6])
+            # Normalize probs for placement
+            B, Nx, Ny = switch_placement_pred.shape
+
+            # Flatten spatial dimensions
+            pred_flat = switch_placement_pred.reshape(B, Nx*Ny)  # (B, Nx*Ny)
+            valid_flat = routing.valid_mask.flatten()         # (Nx*Ny)
             
+            # --- Mask invalid positions by setting logits to -inf ---
+            pred_flat[:, ~valid_flat] = float('-inf')    # invalid positions won't contribute
+            
+            # --- Apply softmax over flattened positions ---
+            probs_flat = F.softmax(pred_flat, dim=1)     # softmax only sees valid positions
+            
+            # --- Reshape probabilities back to 2D grid ---
+            probs_2d = probs_flat.reshape(B, Nx, Ny)  # (B, Nx, Ny)
+            
+            logs["placement_std_max"] = pred_flat[:, valid_flat].std(dim=0).max().item()
             entropy_placement = scatter(
-                compute_entropy(placement_probs)[children_switches_mask],
+                compute_entropy(probs_flat[children_switches_mask]),
                 batch["batch"][batch["node_type"] == 0][children_switches_mask],
                 dim=0,
                 dim_size=self.batch_size_eval,
                 reduce='sum'
             )
             
-            placement_probs_selected = placement_probs[th.arange(placement_probs.size(0), dtype=th.long, device=switch_pred.device), batch["chosen_placement_true"]]
-            placement_logits = switch_pred[children_switches_mask, 1:]
+            placement_probs_selected = probs_2d[
+                th.arange(probs_2d.size(0), dtype=th.long, device=self.device),
+                batch["chosen_placement_true"][:, 0],
+                batch["chosen_placement_true"][:, 1]
+            ]
+            placement_logits = probs_flat[children_switches_mask, :]
         else:
             entropy_placement = th.zeros(self.batch_size_eval, device=self.device)
 
@@ -253,7 +274,10 @@ class Handler:
                 target_positions=routing.target_positions,
             ) for adj, node_type in zip(*unbatch_adj(remove_route_nodes(adj, node_type), batch[node_type != 3], node_type[node_type != 3], self.batch_size_collect)) ])
         else:
-            switch_positions = routing.placement_positions[th.zeros((self.batch_size_collect,), dtype=th.int, device=self.device)] #th.randint(0, routing.placement_positions.shape[0], (self.batch_size_collect,))]
+            switch_positions = routing.placement_positions[
+                th.zeros((self.batch_size_collect,), dtype=th.int, device=self.device),
+                th.zeros((self.batch_size_collect,), dtype=th.int, device=self.device)
+            ]
             
         new_route_id = th.empty(0, dtype=th.int, device=self.device)
         new_type0 = th.empty(0, dtype=th.int, device=self.device)
@@ -417,7 +441,7 @@ class Handler:
         state[new_type0[1::2], 0] = -1 # This is needed otherwise both children have the same input and thus the same output
         state = state[node_type == 0]
         
-        switch_pred, route_edge_pred = actor_model(
+        switch_expansion_pred, switch_placement_pred, route_edge_pred = actor_model(
             edge_index=expanded_edge_index,
             edge_index_to_predict=edge_index_to_predict,
             batch=batch,
@@ -446,57 +470,36 @@ class Handler:
         else:
             value = None
         
-        switch_pred = switch_pred.float() # 0 corresponds to switch expansions, other indices to the predicted positions
-        switch_pred[:, 0] = softmax(switch_pred[:, 0], batch[node_type == 0]) # Normalize probs for switch expansion
-        switch_pred[:, 1:] = F.softmax(switch_pred[:, 1:], dim=1) # Normalize probs for placement
-        
-        route_edge_pred = route_edge_pred.float().squeeze(1)
-        
         # Choose actions for next step
         # Which switch to expand for next expansion (one per sample)
-        switch_expansion = th.ones_like(switch_pred[:, 0], dtype=th.long)
+        switch_expansion_pred = switch_expansion_pred.squeeze(1)
+        switch_expansion_pred = softmax(switch_expansion_pred, batch[node_type == 0]) # Normalize probs for switch expansion
+        
+        switch_expansion = th.ones_like(switch_expansion_pred, dtype=th.long)
     
         mask = (node_type == 0)
         batch_ids = batch[mask]
-        B = batch_ids.max().item() + 1
         
         # --- TEST MODE (greedy argmax) ---
         if test:
-            _, max_indices = scatter_max(switch_pred[:, 0], batch_ids)
+            _, max_indices = scatter_max(switch_expansion_pred, batch_ids)
             switch_expansion[max_indices] = 2
         
         # --- TRAIN MODE (multinomial) ---
         else:
-            # 1. Compute cumulative probs within each segment
-            size = scatter(th.ones_like(batch_ids), batch_ids)
-            sample_end_index = size.cumsum(0)-1
-            
-            cum_probs = th.cumsum(switch_pred[:, 0], dim=0)
-            offset = th.zeros(B+1, device=self.device)
-            offset[1:] = cum_probs[sample_end_index]
-            cum_probs = cum_probs - offset[:-1][batch_ids]
-            cum_probs[sample_end_index] = 1. # Avoid not selecting any switch due to rounding errors
+            # Choose switches using a multinomial distribution
+            chosen_idx = batch_multinomial(switch_expansion_pred, batch_ids)
         
-            # 2. Sample one threshold per segment
-            rand = th.rand(B, device=self.device)
-            rand_per_node = rand[batch_ids]
-        
-            # 3. Find first node per segment where cum_prob >= threshold
-            mask_hit = (cum_probs >= rand_per_node)
-            idx_order = -th.arange(mask_hit.numel(), device=self.device).float()
-            masked =  idx_order * mask_hit
-            masked[~mask_hit] = -th.inf
-            chosen_idx, _ = scatter_max(masked, batch_ids) # returns the largest index for hits
-            chosen_idx = -chosen_idx.long()  # back to positive indices, thus the largest negative becomes the smallest positive
-        
-            # 4. Map back to absolute indices in full graph
+            # Expand those switches
             switch_expansion[chosen_idx] = 2
         
-        switch_probs = switch_pred[switch_expansion == 2, 0] # Extract predictions for expanded nodes (one per sample)
-                                                             # We keep probs for switches even if they are disconnected             
+        switch_probs = switch_expansion_pred[switch_expansion == 2] # Extract predictions for expanded nodes (one per sample)
+                                                                    # We keep probs for switches even if they are disconnected             
              
                 
         # Route selection
+        route_edge_pred = route_edge_pred.float().squeeze(1)
+        
         n = node_type.size(0)
         
         # Map edge to its prediction index in the tensor
@@ -556,15 +559,32 @@ class Handler:
         
         # get placement (only if the model predicts it, here we also predict for isolated nodes)
         if self.predict_placement:
+            # Normalize probs for placement
+            B, Nx, Ny = switch_placement_pred.shape
+
+            # Flatten spatial dimensions
+            pred_flat = switch_placement_pred.reshape(B, Nx*Ny)  # (B, Nx*Ny)
+            valid_flat = routing.valid_mask.flatten()            # (Nx*Ny)
+            
+            # --- Mask invalid positions by setting logits to -inf ---
+            pred_flat[:, ~valid_flat] = float('-inf')    # invalid positions won't contribute
+            
+            # --- Apply softmax over flattened positions ---
+            probs_flat = F.softmax(pred_flat, dim=1)     # softmax only sees valid positions
+            
+            # --- Reshape probabilities back to 2D grid ---
+            probs_2d = probs_flat.reshape(B, Nx, Ny)  # (B, Nx, Ny)
+            
             children_switches_mask = (state.squeeze(1) != 0) # Only children of expansion can be moved
-        
+            
             if test:
                 # Greedy selection per switch
-                chosen_placement = th.argmax(switch_pred[:, 1:], dim=1)
+                chosen_flat = probs_flat.argmax(dim=1)
             else:
-                # Sample from softmax for each row
-                chosen_placement = th.multinomial(switch_pred[:, 1:], num_samples=1).squeeze(1)
-            placement_probs = switch_pred[th.arange(switch_pred.size(0), device=switch_pred.device), chosen_placement + 1]
+                chosen_flat = th.multinomial(probs_flat, num_samples=1).squeeze(1)
+            
+            chosen_placement = th.stack([chosen_flat // Ny, chosen_flat % Ny], dim=1)
+            placement_probs = probs_2d[th.arange(switch_placement_pred.size(0), device=self.device), chosen_placement[:, 0], chosen_placement[:, 1]]
             
             
         
@@ -644,14 +664,14 @@ class Handler:
                 ) for i, (adj, node_type) in enumerate(zip(*unbatch_adj(remove_route_nodes(adj, node_type), batch[node_type != 3], node_type[node_type != 3], self.batch_size_collect)))
             ])
         else:
-            switch_positions[children_switches_mask] = routing.placement_positions[chosen_placement[children_switches_mask]]
+            switch_positions[children_switches_mask] = routing.placement_positions[chosen_placement[children_switches_mask, 0], chosen_placement[children_switches_mask, 1]]
         
         
         # Once we have the routing / placement, compute reward and probability for the chosen action
         if last_step_flag:
             # Wirelength and routelength
             wirelength, routelength = routing.get_wirelength(adj, node_type, switch_positions, batch, test)
-            reward = -routelength #-(wirelength + 0.5*routelength) # Minus sign because we want to minimize the wirelength
+            reward = -routelength # -(wirelength + 0.5*routelength) # Minus sign because we want to minimize the wirelength
         else:
             wirelength = 0
             routelength = 0

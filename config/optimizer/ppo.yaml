@@ -2,7 +2,7 @@ name: PPO
 compute_value_function: True
 
 parameters:
-  clip_epsilon: 0.2
+  clip_epsilon: 0.1
   value_coef: 0.5
   entropy_coef: 0.01
   entropy_decay_rate: 1. # no decay
@@ -10,4 +10,4 @@ parameters:
   clip_value_loss: False
   normalize_advantages: True
   
-  warm_up: 2_000 # 5000 steps where only the critic is trained
+  warm_up: 0 # number of steps for which only the critic is trained

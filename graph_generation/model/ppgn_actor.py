@@ -19,13 +19,18 @@ class PPGN_actor(Module):
         init_in_features: int,
         target_in_features: int,
         switch_in_features: int,
-        switch_out_features: int,
+        switch_expansion_out_features: int,
+        switch_placement_out_features: tuple[int, int],
         edge_out_features: int,
         emb_features: int,
         hidden_features: int,
         ppgn_features: int,
         num_layers: int,
-        dropout: float = 0.0,
+        dropout: float,
+        latent_map_size: int,
+        latent_channels: int,
+        kernel_sizes: list[int],
+        channel_sizes: list[int]
     ):
         super().__init__()
         
@@ -51,14 +56,46 @@ class PPGN_actor(Module):
         )
         
         # Out layers        
-        self.switch_out_layer = Linear((num_layers + 1) * hidden_features, switch_out_features)
+        self.switch_expansion_out_layer = Linear((num_layers + 1) * hidden_features, switch_expansion_out_features)
+        
+        if switch_expansion_out_features is not None:
+            self.predict_placement = True
+            
+            Nx, Ny = switch_placement_out_features
+            self.H0 = self.W0 = latent_map_size
+            self.latent_channels = latent_channels
+            stages = len(kernel_sizes)
+    
+            # linearly compute intermediate sizes
+            sizes = [
+                (
+                    round(self.H0 + (Nx - self.H0) * (i + 1) / stages),
+                    round(self.W0 + (Ny - self.W0) * (i + 1) / stages),
+                )
+                for i in range(stages)
+            ]
+            
+            # Project latent vector to spatial map
+            self.switch_placement_latent_to_map = nn.Linear(
+                (num_layers + 1) * hidden_features,
+                self.latent_channels * self.H0 * self.W0
+            )
+    
+            # Build upsampling decoder
+            conv_layers = []
+            in_channels = self.latent_channels
+            for i in range(stages):
+                conv_layers.append(nn.Upsample(size=sizes[i], mode="bilinear", align_corners=False))
+                conv_layers.append(nn.Conv2d(in_channels, channel_sizes[i], kernel_size=kernel_sizes[i], padding=kernel_sizes[i]//2))
+                conv_layers.append(nn.GELU())
+                in_channels = channel_sizes[i]
+            
+            conv_layers.append(nn.Conv2d(in_channels, 1, kernel_size=1))  # final logits
+            self.switch_placement_conv = nn.Sequential(*conv_layers)
+        else:
+            self.predict_placement = False
+            
         self.edge_out_layer = Linear((num_layers + 1) * hidden_features, edge_out_features)
-        
-        nn.init.normal_(self.switch_out_layer.weight, std=0.01)
-        nn.init.zeros_(self.switch_out_layer.bias)
-        
-        nn.init.normal_(self.edge_out_layer.weight, std=0.01)
-        nn.init.zeros_(self.edge_out_layer.bias)
 
         # Dropout
         self.dropout = Dropout(dropout)
@@ -231,14 +268,26 @@ class PPGN_actor(Module):
         x = self.dropout(x)
 
         # Out layers
-        out_switch = self.switch_out_layer(x[:n][node_type == 0])
+        out_switch_expansion = self.switch_expansion_out_layer(x[:n][node_type == 0])
+        
+        if self.predict_placement:
+            out_switch_placement = self.switch_placement_conv(
+                self.switch_placement_latent_to_map(x[:n][node_type == 0]).view(
+                    out_switch_expansion.size(0),
+                    self.latent_channels,
+                    self.H0,
+                    self.W0
+                )
+            ).squeeze(1)
+        else:
+            out_switch_placement = None
         
         if edge_index_to_predict.size(1) > 0:
             out_edge = self.edge_out_layer(x[n:])
         else:
             out_edge = th.empty((0, 1), device=x.device)
             
-        return out_switch, out_edge
+        return out_switch_expansion, out_switch_placement, out_edge
 
 
 class SparsePPGNLayer(Module):

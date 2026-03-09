@@ -115,7 +115,7 @@ def main(cfg: DictConfig):
         placement_predicted_dim = 0
     elif cfg.training.placement == "predicted":
         placement = None
-        placement_predicted_dim = routing.placement_positions.size(0)
+        placement_predicted_dim = routing.placement_positions.shape[:2]
     else:
         raise ValueError(f"Unknown placement name: {cfg.training.placement}")
 
@@ -145,13 +145,18 @@ def main(cfg: DictConfig):
             init_in_features=2,
             target_in_features=2,
             switch_in_features=2,
-            switch_out_features=1 + placement_predicted_dim,
+            switch_expansion_out_features=1,
+            switch_placement_out_features=placement_predicted_dim,
             edge_out_features=1,
             emb_features=cfg.actor_model.emb_features,
             hidden_features=cfg.actor_model.hidden_features,
             ppgn_features=cfg.actor_model.ppgn_features,
             num_layers=cfg.actor_model.num_layers,
-            dropout=cfg.actor_model.dropout
+            dropout=cfg.actor_model.dropout,
+            latent_map_size=cfg.actor_model.latent_map_size,
+            latent_channels=cfg.actor_model.latent_channels,
+            kernel_sizes=cfg.actor_model.kernel_sizes,
+            channel_sizes=cfg.actor_model.channel_sizes
         )
     else:
         raise ValueError(f"Unknown actor model name: {cfg.actor_model.name}")

@@ -70,7 +70,15 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
             node_colors[node] = 'brown'; node_shapes[node] = 's'
     
     # Draw edges via your custom Manhattan function
-    draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, blockages_dimensions)
+    hanan_points = draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, blockages_dimensions)
+    
+    # Draw the Hanan grid
+    hanan_x = sorted(set(x for x, y in hanan_points.keys()))
+    hanan_y = sorted(set(y for x, y in hanan_points.keys()))
+    for x in hanan_x:
+        ax.axvline(x=x, color='gray', linestyle='--', linewidth=0.5, alpha=0.3, zorder=-2)
+    for y in hanan_y:
+        ax.axhline(y=y, color='gray', linestyle='--', linewidth=0.5, alpha=0.3, zorder=-2)
     
     # Draw nodes by shape
     for shape, nodes in [('s', [n for n in graph.nodes() if node_shapes.get(n) == 's']),
@@ -259,6 +267,8 @@ def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, bl
                 zorder=0
             )
             ax.add_patch(arrow)
+            
+    return point_dict
 
 
 def _segment_blocked(p1, p2, block_pos, block_dims):

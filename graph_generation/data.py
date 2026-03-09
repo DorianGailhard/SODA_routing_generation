@@ -31,7 +31,7 @@ class Routing:
             self.placement_positions = None
             self.manhattan_calculator = ManhattanDistanceCalculator(self.floorplan_dim, self.blockages_positions, self.blockages_dimensions, self.device)
         else:
-            self.placement_positions = self.compute_placement_positions()
+            self.placement_positions, self.valid_mask = self.compute_placement_positions()
             self.manhattan_calculator = ManhattanDistanceCalculator_FinitePositions(self.floorplan_dim, self.blockages_positions, self.blockages_dimensions, self.placement_positions, self.device)
         
     def routing_to_torch_sparse(self, route_graph):
@@ -192,30 +192,34 @@ class Routing:
     
     def compute_placement_positions(self):
         # Extract blockage boundaries
-        blockage_mins = self.blockages_positions  # [n_blockages, 2]
+        blockage_mins = self.blockages_positions  # [B, 2]
         blockage_sizes = self.blockages_dimensions
         blockage_maxs = blockage_mins + blockage_sizes
     
-        # --- 1. Build Hanan grid (correct x/y axis) ---
+        # --- 1. Build Hanan grid ---
         x_coords = th.cat([
             blockage_mins[:, 0],
             blockage_maxs[:, 0],
             self.init_positions[:, 0],
             self.target_positions[:, 0]
-        ]).unique()
+        ]).unique().sort().values
     
         y_coords = th.cat([
             blockage_mins[:, 1],
             blockage_maxs[:, 1],
             self.init_positions[:, 1],
             self.target_positions[:, 1]
-        ]).unique()
+        ]).unique().sort().values
     
-        xx, yy = th.meshgrid(x_coords, y_coords, indexing='xy')
-        positions = th.stack([xx.flatten(), yy.flatten()], dim=1)  # [P, 2]
+        xx, yy = th.meshgrid(x_coords, y_coords, indexing='xy')  # [Nx, Ny]
+    
+        grid_positions = th.stack([xx, yy], dim=-1)  # [Nx, Ny, 2]
+    
+        # Flatten only for vectorized geometric tests
+        positions = grid_positions.reshape(-1, 2)  # [P, 2]
     
         # --- 2. Detect points inside blockages ---
-        pos = positions.unsqueeze(1)     # [P, 1, 2]
+        pos = positions.unsqueeze(1)  # [P, 1, 2]
         blk_min = blockage_mins.unsqueeze(0)  # [1, B, 2]
         blk_max = blockage_maxs.unsqueeze(0)  # [1, B, 2]
     
@@ -226,55 +230,50 @@ class Routing:
         inside_x = (px > xmin) & (px < xmax)
         inside_y = (py > ymin) & (py < ymax)
     
-        inside_any_block = (inside_x & inside_y).any(dim=1)
+        inside_any_block = (inside_x & inside_y).any(dim=1)  # [P]
     
         # --- 3. Seam detection ---
         tol = 1e-6
-        
-        # Check which blockages each point is on the border of
-        on_vert = (px - xmin).abs() <= tol  # (P, B) - point on vertical border of blockage
+    
+        on_vert = (px - xmin).abs() <= tol
         on_vert &= (py > ymin) & (py < ymax)
-        
-        on_horiz = (py - ymin).abs() <= tol  # (P, B) - point on horizontal border of blockage
+    
+        on_horiz = (py - ymin).abs() <= tol
         on_horiz &= (px > xmin) & (px < xmax)
-        
-        # For each pair of blockages, check if their ranges overlap (B, B)
-        # Use the original blockage boundaries, not the broadcasted ones
-        blk_xmin = blockage_mins[:, 0]  # (B,)
-        blk_ymin = blockage_mins[:, 1]  # (B,)
-        blk_xmax = blockage_maxs[:, 0]  # (B,)
-        blk_ymax = blockage_maxs[:, 1]  # (B,)
-        
+    
+        blk_xmin = blockage_mins[:, 0]
+        blk_ymin = blockage_mins[:, 1]
+        blk_xmax = blockage_maxs[:, 0]
+        blk_ymax = blockage_maxs[:, 1]
+    
         overlap_y = (blk_ymin.unsqueeze(1) <= blk_ymax.unsqueeze(0)) & \
                     (blk_ymax.unsqueeze(1) >= blk_ymin.unsqueeze(0))
-        
+    
         overlap_x = (blk_xmin.unsqueeze(1) <= blk_xmax.unsqueeze(0)) & \
                     (blk_xmax.unsqueeze(1) >= blk_xmin.unsqueeze(0))
-        
-        # Mask to exclude self-comparisons
+    
         B = blk_xmin.shape[0]
         not_same = ~th.eye(B, dtype=th.bool, device=blk_xmin.device)
-        
-        # For vertical seams: point on vertical border of two different blockages
-        # whose y-ranges overlap
-        vert_seam_pairs = on_vert.unsqueeze(2) & on_vert.unsqueeze(1)  # (P, B, B)
-        vert_seam_pairs &= overlap_y.unsqueeze(0)  # (P, B, B)
-        vert_seam_pairs &= not_same.unsqueeze(0)   # Exclude same blockage
-        vert_seam = vert_seam_pairs.any(dim=2).any(dim=1)  # (P,)
-        
-        # For horizontal seams: point on horizontal border of two different blockages
-        # whose x-ranges overlap
-        horiz_seam_pairs = on_horiz.unsqueeze(2) & on_horiz.unsqueeze(1)  # (P, B, B)
-        horiz_seam_pairs &= overlap_x.unsqueeze(0)  # (P, B, B)
-        horiz_seam_pairs &= not_same.unsqueeze(0)   # Exclude same blockage
-        horiz_seam = horiz_seam_pairs.any(dim=2).any(dim=1)  # (P,)
-        
+    
+        vert_seam_pairs = on_vert.unsqueeze(2) & on_vert.unsqueeze(1)
+        vert_seam_pairs &= overlap_y.unsqueeze(0)
+        vert_seam_pairs &= not_same.unsqueeze(0)
+        vert_seam = vert_seam_pairs.any(dim=2).any(dim=1)
+    
+        horiz_seam_pairs = on_horiz.unsqueeze(2) & on_horiz.unsqueeze(1)
+        horiz_seam_pairs &= overlap_x.unsqueeze(0)
+        horiz_seam_pairs &= not_same.unsqueeze(0)
+        horiz_seam = horiz_seam_pairs.any(dim=2).any(dim=1)
+    
         seam = vert_seam | horiz_seam
     
-        # --- 4. Final valid placements ---
-        valid_positions = positions[(~inside_any_block) & (~seam)]
+        # --- 4. Valid mask ---
+        valid_flat = (~inside_any_block) & (~seam)
     
-        return valid_positions
+        Nx, Ny = xx.shape
+        valid_mask = valid_flat.reshape(Nx, Ny)
+    
+        return grid_positions, valid_mask
 
     def get_wirelength(self, adj: SparseTensor, node_type: th.Tensor,
                    positions_switches: th.Tensor, batch: th.Tensor, test=False) :

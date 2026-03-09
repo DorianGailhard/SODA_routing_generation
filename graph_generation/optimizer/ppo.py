@@ -63,12 +63,14 @@ class PPO(Optimizer):
         
         # Normalize advantages
         if self.normalize_advantages:
-            normalized_advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+            advantages_for_loss = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        else:
+            advantages_for_loss = advantages
         
         # Policy loss
         ratios = torch.exp(log_probs - old_log_probs)
-        surr1 = ratios * normalized_advantages
-        surr2 = torch.clamp(ratios, 1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon) * normalized_advantages
+        surr1 = ratios * advantages_for_loss
+        surr2 = torch.clamp(ratios, 1.0 - self.clip_epsilon, 1.0 + self.clip_epsilon) * advantages_for_loss
         policy_loss = -torch.mean(torch.min(surr1, surr2))
         
         # Entropy loss
@@ -127,7 +129,7 @@ class PPO(Optimizer):
             "explained_variance": explained_variance,
             "advantages_mean": adv_mean,
             "advantages_std": adv_std,
-            "advantages_normalized_max_abs": normalized_advantages.abs().max().item(),
+            "advantages_normalized_max_abs": advantages_for_loss.abs().max().item(),
             "entropy": entropy_loss.item(),
             "entropy_expansion": entropy_expansion.mean().item(),
             "entropy_route": entropy_route.mean().item(),
