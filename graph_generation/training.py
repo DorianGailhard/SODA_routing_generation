@@ -13,15 +13,15 @@ from matplotlib.figure import Figure
 import wandb
 
 import torch.nn as nn
+import numpy as np
 
 from .replay_buffer import ReplayBuffer
-from .visualization import draw_styled_network
+from .visualization import draw_styled_network, draw_styled_network_heatmap
 
 
 class Trainer:
     def __init__(
         self,
-        sign_net,
         actor_model,
         critic_model,
         handler,
@@ -48,9 +48,6 @@ class Trainer:
         
         if critic_model is not None:
             critic_model = critic_model.to(self.device)
-            
-        if sign_net is not None:
-            sign_net = sign_net.to(self.device)
 
         # Wrap with DDP if distributed
         self.is_distributed = self.world_size > 1
@@ -65,18 +62,10 @@ class Trainer:
                 )
             else:
                 self.critic_model = None
-
-            if sign_net is not None:
-                self.sign_net = nn.parallel.DistributedDataParallel(
-                    sign_net, device_ids=[int(self.device.split(":")[-1])], output_device=int(self.device.split(":")[-1])
-                )
-            else:
-                self.sign_net = None
         else:
             # single-GPU / CPU
             self.actor_model = actor_model
             self.critic_model = critic_model
-            self.sign_net = sign_net
 
         self.handler = handler.to(self.device)
         
@@ -93,12 +82,6 @@ class Trainer:
                 "params": self.actor_model.parameters(),
                 "lr": cfg.training.actor_lr,
             }]
-        
-        if self.sign_net is not None:
-            param_groups.append({
-                "params": self.sign_net.parameters(),
-                "lr": cfg.training.actor_lr,
-            })
         
         if self.critic_model is not None:
             param_groups.append({
@@ -272,47 +255,18 @@ class Trainer:
 
     def collect_trajectory_to_buffer(self):
         for i in range(self.cfg.replay_buffer.n_pass_collect):
-            ( batch_each_step,
-              adj_each_step,
-              node_type_each_step,
-              routes_two_steps_each_step,
-              routes_three_steps_each_step,
-              route_id_each_step,
-              spectral_features_each_step,
-              switch_positions_each_step,
-              switch_expansion_true_each_step,
-              chosen_routes_each_step,
-              chosen_placement_true_each_step,
-              reward_each_step,
-              log_prob_each_step,
-              value_each_step,
-              state_each_step
-            ) = self.handler.collect_trajectory(
+            graph_states, actions = self.handler.collect_trajectory(
                 routing=self.routing,
                 actor_model=self.actor_model,
                 critic_model=self.critic_model,
-                sign_net=self.sign_net,
                 placement=self.placement,
                 depth_episode=self.cfg.training.depth_episode
             )
                 
             self.replay_buffer.push(
-                     batch_each_step,
-                     adj_each_step,
-                     node_type_each_step,
-                     routes_two_steps_each_step,
-                     routes_three_steps_each_step,
-                     route_id_each_step,
-                     spectral_features_each_step,
-                     switch_positions_each_step,
-                     switch_expansion_true_each_step,
-                     chosen_routes_each_step,
-                     chosen_placement_true_each_step,
-                     reward_each_step,
-                     log_prob_each_step,
-                     value_each_step,
-                     state_each_step
-                )
+                graph_states,
+                actions
+            )
         
         self.replay_buffer.collate()
 
@@ -326,8 +280,10 @@ class Trainer:
             batch_id, old_values, old_log_probs, advantages, returns, returns_std = self.replay_buffer.sample()
         
             # Evaluate policy for the sampled batch
-            new_log_probs, new_values, entropy_expansion, entropy_route, entropy_placement, switch_logits, grouped_logits, placement_logits, logs = self.handler.evaluate_sample(
-                self.routing, batch_id, self.actor_model, self.critic_model, self.sign_net
+            ( new_log_probs, new_values, entropy_expansion, entropy_route,
+             entropy_placement, switch_logits, grouped_logits, placement_logits,
+             logs ) = self.handler.evaluate_sample(
+                self.routing, batch_id, self.actor_model, self.critic_model
             )
         
             kwargs = {
@@ -412,11 +368,10 @@ class Trainer:
         if self.critic_model is not None:
             self.critic_model.eval()
         
-        generated_samples, wirelength, routelength, reward = self.handler.collect_trajectory(
+        generated_samples = self.handler.collect_trajectory(
             routing=self.routing,
             actor_model=self.actor_model,
             critic_model=self.critic_model,
-            sign_net=self.sign_net,
             placement=self.placement,
             depth_episode=self.cfg.training.depth_episode,
             test=True
@@ -446,13 +401,18 @@ class Trainer:
         test_results["example"] = fig
         plt.close(fig)
         
-        test_results["wirelength_for_example"] = wirelength[0].item()
-        test_results["routelength_for_example"] = routelength[0].item()
-        test_results["reward_for_example"] = reward[0].item()
+        fig = draw_styled_network_heatmap(routing["floorplan_size"], routing["blockages_positions"], routing["blockages_dimensions"], routing["graph"],
+                                          self.routing.placement_positions.cpu().numpy(), self.routing.valid_mask.cpu().numpy(), routing["probs_placement"])
+        test_results["heatmap"] = fig
+        plt.close(fig)
         
-        test_results["wirelength_mean"] = wirelength[0].mean().item()
-        test_results["routelength_mean"] = routelength[0].mean().item()
-        test_results["reward_mean"] = reward[0].mean().item()
+        test_results["wirelength_for_example"] = routing["wirelength"]
+        test_results["routelength_for_example"] = routing["routelength"]
+        test_results["reward_for_example"] = routing["reward"]
+        
+        test_results["wirelength_mean"] = np.mean([r["wirelength"] for r in generated_samples])
+        test_results["routelength_mean"] = np.mean([r["routelength"] for r in generated_samples])
+        test_results["reward_mean"] = np.mean([r["reward"] for r in generated_samples])
         
         # Log results
         self.log({"test": test_results})
@@ -470,7 +430,9 @@ class Trainer:
         if self.rank != 0:
             return
         
-        for key, value in log_dict.items():
+        for key in sorted(log_dict):
+            value = log_dict[key]
+            
             if isinstance(value, dict):
                 print(f"{'   ' * indent}{key}:")
                 self.log(value, prefix=f"{prefix}{key}/", indent=indent + 1)

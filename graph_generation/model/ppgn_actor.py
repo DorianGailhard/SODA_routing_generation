@@ -43,12 +43,12 @@ class PPGN_actor(Module):
         self.switch_pos_layer = Linear(switch_in_features, emb_features)
         
         # In layers
-        self.init_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
-        self.target_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
-        self.switch_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
-        self.route_node_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
-        self.edge_in_mlp = MLP(4 * emb_features, [hidden_features, hidden_features])
-        self.edge_to_predict_in_mlp = MLP(4 * emb_features, [hidden_features, hidden_features])
+        self.init_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
+        self.target_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
+        self.switch_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
+        self.route_node_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
+        self.edge_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
+        self.edge_to_predict_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
 
         # GNN layers
         self.sparse_ppgn_layers = ModuleList(
@@ -110,7 +110,6 @@ class PPGN_actor(Module):
         init_positions,
         target_positions,
         switch_positions,
-        node_emb,
         state
     ):
         # Embedding
@@ -129,7 +128,6 @@ class PPGN_actor(Module):
         # Initiators
         x_init = [
             init_pos_emb,
-            node_emb[node_type==1]
         ]
         x_init = th.cat(x_init, dim=-1)
             
@@ -139,7 +137,6 @@ class PPGN_actor(Module):
         # Targets
         x_target = [
             target_pos_emb,
-            node_emb[node_type==2]
         ]
         
         x_target = th.cat(x_target, dim=-1)
@@ -150,7 +147,6 @@ class PPGN_actor(Module):
         # Switches
         x_switch = [
             switch_pos_emb,
-            node_emb[node_type==0]
         ]
         
         x_switch = th.cat(x_switch, dim=-1)
@@ -161,7 +157,6 @@ class PPGN_actor(Module):
         # Route nodes
         x_route_node = [
             route_id_emb[node_type==3],
-            node_emb[node_type==3]
         ]
         
         x_route_node = th.cat(x_route_node, dim=-1)
@@ -173,10 +168,8 @@ class PPGN_actor(Module):
         # Edges
         # Original edges
         x_edge = [
-            node_emb[edge_index[0]],
-            node_emb[edge_index[1]],
             route_id_emb[edge_index[0]],
-            route_id_emb[edge_index[1]]
+            route_id_emb[edge_index[1]],
         ]
         
         x_edge = th.cat(x_edge, dim=-1)
@@ -190,12 +183,12 @@ class PPGN_actor(Module):
         # for each triangle (a, b, c) the message x[a] * x[b] is sent to x[c]
         # a = (s,u), b = (u,v), c = (v,t)
         # add self-loops and symmetric edges
-        self_loop_index = th.arange(node_emb.size(0), device=node_emb.device)[
+        self_loop_index = th.arange(node_type.size(0), device=node_type.device)[
             None, :
         ].expand(2, -1)
         edge_index_ext = th.cat([self_loop_index, edge_index], dim=1)
         
-        x = th.zeros(node_emb.size(0), x_init.size(1), device=x_init.device)
+        x = th.zeros(node_type.size(0), x_init.size(1), device=x_init.device)
 
         # Change the indices so they correspond to the indices of the graph
         x[node_type == 0] = x_switch
@@ -204,7 +197,7 @@ class PPGN_actor(Module):
         x[node_type == 3] = x_route_node
         x = th.cat([x, x_edge], dim=0)
 
-        n = node_emb.size(0)
+        n = node_type.size(0)
         edge_id = edge_index_ext[0] * n + edge_index_ext[1]
         edge_id_to_edge_num = th.full((n * n,), -1, dtype=th.long, device=x.device)
         edge_id_to_edge_num[edge_id] = th.arange(edge_id.size(0), device=x.device)
@@ -213,10 +206,8 @@ class PPGN_actor(Module):
         # Replace edge embedding with a special embedding when the edge needs to be predicted (not very clean, but don't know how to do it else)
         # Original edges
         x_edge_to_predict = [
-            node_emb[edge_index_to_predict[0]],
-            node_emb[edge_index_to_predict[1]],
             route_id_emb[edge_index_to_predict[0]],
-            route_id_emb[edge_index_to_predict[1]]
+            route_id_emb[edge_index_to_predict[1]],
         ]
         
         x_edge_to_predict = th.cat(x_edge_to_predict, dim=-1)

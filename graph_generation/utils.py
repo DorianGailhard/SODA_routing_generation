@@ -1,6 +1,32 @@
 import torch as th
 from torch_scatter import scatter, scatter_max
 
+from dataclasses import dataclass
+from typing import Optional
+from torch_sparse import SparseTensor
+
+# Data classes for a compact state and action storage
+@dataclass
+class GraphState:
+    batch: th.Tensor
+    adj: SparseTensor
+    node_type: th.Tensor
+    route_id: th.Tensor
+    switch_positions: th.Tensor
+
+@dataclass
+class ActionRecord:
+    routes_two_steps: th.Tensor
+    routes_three_steps: th.Tensor
+    switch_expansion: th.Tensor
+    chosen_routes: th.Tensor
+    chosen_placement: Optional[th.Tensor]  # None if placement is not predicted
+    reward: th.Tensor
+    log_prob: th.Tensor
+    value: th.Tensor
+    state: th.Tensor
+    
+
 def batch_multinomial(probs, batch):
     """
     Samples one index per segment according to per-segment probability distributions.

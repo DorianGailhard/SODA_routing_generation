@@ -6,4 +6,4 @@ defaults:
 name: test
 
 dataset:
-  name: complex1
+  name: floorplan0

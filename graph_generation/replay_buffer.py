@@ -16,7 +16,6 @@ class ReplayBuffer:
         self.routes_two_steps = []
         self.routes_three_steps = []
         self.route_id = []
-        self.spectral_features = []
         self.switch_positions = []
         self.switch_expansion_true = []
         self.chosen_routes = []
@@ -45,46 +44,31 @@ class ReplayBuffer:
         self.num_batches = 0
         
 
-    def push(self,
-             batch,
-             adj,
-             node_type,
-             routes_two_steps,
-             routes_three_steps,
-             route_id,
-             spectral_features,
-             switch_positions,
-             switch_expansion_true,
-             chosen_routes,
-             chosen_placement_true,
-             reward,
-             log_prob,
-             value,
-             state):
+    def push(self, graph_states, actions):
         """
-        Extend the buffer with lists of tensors.
+        Extend the buffer.
         """
-        device = batch[0].device
+        device = graph_states[0].batch.device
         
-        self.rewards.append(reward)
-        self.log_probs.append(log_prob)
-        self.values.append(value)
-        self.last_step_flag.extend([th.full((self.batch_size_collect,), False, dtype=th.bool, device=device) for _ in range(len(batch))])
+        self.rewards.append([a.reward for a in actions])
+        self.log_probs.append([a.log_prob for a in actions])
+        self.values.append([a.value for a in actions])
+        self.last_step_flag.extend([th.full((self.batch_size_collect,), False, dtype=th.bool, device=device) for _ in range(len(actions))])
         self.last_step_flag[-1][:] = True
         
-        # --- Store raw lists ---
-        self.batch.extend(batch)
-        self.adj.extend(adj)
-        self.node_type.extend(node_type)
-        self.routes_two_steps.extend(routes_two_steps)
-        self.routes_three_steps.extend(routes_three_steps)
-        self.route_id.extend(route_id)
-        self.spectral_features.extend(spectral_features)
-        self.switch_positions.extend(switch_positions)
-        self.switch_expansion_true.extend(switch_expansion_true)
-        self.chosen_routes.extend(chosen_routes)
-        self.chosen_placement_true.extend(chosen_placement_true)
-        self.state.extend(state)
+        for g, a in zip(graph_states, actions):
+            self.batch.append(g.batch)
+            self.adj.append(g.adj)
+            self.node_type.append(g.node_type)
+            self.route_id.append(g.route_id)
+            self.switch_positions.append(g.switch_positions)
+            
+            self.routes_two_steps.append(a.routes_two_steps)
+            self.routes_three_steps.append(a.routes_three_steps)
+            self.switch_expansion_true.append(a.switch_expansion)
+            self.chosen_routes.append(a.chosen_routes)
+            self.chosen_placement_true.append(a.chosen_placement)
+            self.state.append(a.state)
     
     def collate(self):
         """
@@ -212,11 +196,6 @@ class ReplayBuffer:
     
         # --- Collate simple node-wise tensors ---
         self.node_type = th.cat(self.node_type, dim=0)
-        if self.spectral_features[0] is not None:
-            self.spectral_features = th.cat(self.spectral_features, dim=0)
-        else:
-            self.spectral_features = None
-    
         self.switch_positions = th.cat(self.switch_positions, dim=0)
         self.switch_expansion_true = th.cat(self.switch_expansion_true, dim=0)
         self.chosen_placement_true = th.cat(self.chosen_placement_true, dim=0)
@@ -255,7 +234,6 @@ class ReplayBuffer:
         # --- Subset and remap tensors ---
         batch_sub = old_to_new_batch[self.batch[mask_nodes]]
         node_type_sub = self.node_type[mask_nodes]
-        spectral_sub = self.spectral_features[mask_nodes] if self.spectral_features is not None else None
         switch_pos_sub = self.switch_positions[mask_nodes_type0]
         switch_exp_sub = self.switch_expansion_true[mask_nodes_type0]
         chosen_place_sub = self.chosen_placement_true[mask_nodes_type0]
@@ -294,7 +272,6 @@ class ReplayBuffer:
             "routes_two_steps": routes_two_sub,
             "routes_three_steps": routes_three_sub,
             "route_id": route_id_sub,
-            "spectral_features": spectral_sub,
             "switch_positions": switch_pos_sub,
             "switch_expansion_true": switch_exp_sub,
             "chosen_routes_true": chosen_routes_sub,
@@ -338,7 +315,6 @@ class ReplayBuffer:
         self.routes_two_steps = []
         self.routes_three_steps = []
         self.route_id = []
-        self.spectral_features = []
         self.switch_positions = []
         self.switch_expansion_true = []
         self.chosen_routes = []

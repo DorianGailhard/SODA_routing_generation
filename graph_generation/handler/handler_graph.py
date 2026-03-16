@@ -51,6 +51,7 @@ def expand_routing(
 
     return node_type, batch, route_id, new_route_id, adj_expanded, switch_positions, new_type0
 
+
 def get_expanded_adj(
     adj_reduced: SparseTensor,
     expansion_matrix: th.Tensor,
@@ -135,6 +136,7 @@ def get_expanded_adj(
             
     return adj_expanded, new_batch, new_route_id
 
+
 def remove_isolated_nodes(
     adj_matrix: SparseTensor,
     node_type: th.Tensor
@@ -178,3 +180,70 @@ def remove_isolated_nodes(
     )
 
     return new_adj, final_nodes
+
+
+def remove_route_nodes(adj: SparseTensor, node_type: th.Tensor) -> SparseTensor:
+    """Reconstruct the "physical" graph by removing the logical route nodes from it."""
+    row, col, _ = adj.coo()
+    device = row.device
+
+    src_type = node_type[row]
+    dst_type = node_type[col]
+
+    is_type3 = node_type == 3
+
+    N = node_type.size(0)
+
+    # Step 1: Determine which type3 nodes have type0 in or out neighbors
+    mask_in = dst_type == 3
+    in_dst = col[mask_in]
+    type0_to_type3 = src_type[mask_in] == 0
+
+    has_type0_before = th.zeros(N, dtype=th.bool, device=device)
+    has_type0_before.index_put_((in_dst[type0_to_type3],), th.ones(1, dtype=th.bool, device=device), accumulate=True)
+
+    mask_out = src_type == 3
+    out_src = row[mask_out]
+    type3_to_type0 = dst_type[mask_out] == 0
+
+    has_type0_after = th.zeros(N, dtype=th.bool, device=device)
+    has_type0_after.index_put_((out_src[type3_to_type0],), th.ones(1, dtype=th.bool, device=device), accumulate=True)
+
+    # Step 2: Build mask to keep only valid edges
+    keep = th.zeros(row.size(0), dtype=th.bool, device=device)
+
+    # Keep all type0 → type0
+    keep |= (src_type == 0) & (dst_type == 0)
+
+    # Keep type1 → type3 only if no type0 before
+    keep |= (src_type == 1) & (dst_type == 3) & (~has_type0_before[col])
+
+    # Keep type3 → type2 only if no type0 after
+    keep |= (src_type == 3) & (dst_type == 2) & (~has_type0_after[row])
+
+    # Step 3: Filter and rebuild adj
+    row_filtered = row[keep]
+    col_filtered = col[keep]
+
+    adj_filtered = SparseTensor(row=row_filtered, col=col_filtered,
+                                sparse_sizes=(N, N)).coalesce()
+
+    # Step 4: Build masks for contraction
+    not_type3 = ~is_type3
+
+    A = adj_filtered[not_type3, is_type3]
+    B = adj_filtered[is_type3, not_type3]
+
+    # Contract: A @ B
+    final = A @ B
+
+    return final
+
+
+def edge_index_to_num(edge_index, n):
+    """Return a mapping from [source, end] to a 1D indexing for edges."""
+    edge_id = edge_index[0] * n + edge_index[1]
+    edge_id_to_edge_num = th.full((n * n,), -1, dtype=th.long, device=edge_index.device)
+    edge_id_to_edge_num[edge_id] = th.arange(edge_id.size(0), device=edge_index.device)
+    
+    return edge_id_to_edge_num

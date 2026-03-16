@@ -92,7 +92,7 @@ def main(cfg: DictConfig):
         )
         
     # Fix seeds — make them different per rank to diversify data collection across processes
-    seed = 1 + local_rank
+    seed = 42 + local_rank
     random.seed(seed)
     np.random.seed(seed)
     th.manual_seed(seed)
@@ -119,27 +119,7 @@ def main(cfg: DictConfig):
     else:
         raise ValueError(f"Unknown placement name: {cfg.training.placement}")
 
-    # Spectral Features
-    spectrum_extractor = (
-        gg.spectral.SpectrumExtractor(
-            num_features=cfg.spectral.num_features,
-            normalized=cfg.spectral.normalized_laplacian,
-        )
-        if cfg.spectral.num_features > 0
-        else None
-    )
-
     # Model
-    if cfg.spectral.num_features > 0:
-        sign_net = gg.model.SignNet(
-            num_eigenvectors=cfg.spectral.num_features,
-            hidden_features=cfg.sign_net.hidden_features,
-            out_features=cfg.actor_model.emb_features,
-            num_layers=cfg.sign_net.num_layers,
-        )
-    else:
-        sign_net = None
-
     if cfg.actor_model.name == "ppgn":
         actor_model = gg.model.PPGN_actor(
             init_in_features=2,
@@ -168,11 +148,11 @@ def main(cfg: DictConfig):
                 init_in_features=2,
                 target_in_features=2,
                 switch_in_features=2,
-                emb_features=cfg.actor_model.emb_features,
-                hidden_features=cfg.actor_model.hidden_features,
-                ppgn_features=cfg.actor_model.ppgn_features,
-                num_layers=cfg.actor_model.num_layers,
-                dropout=cfg.actor_model.dropout
+                emb_features=cfg.critic_model.emb_features,
+                hidden_features=cfg.critic_model.hidden_features,
+                ppgn_features=cfg.critic_model.ppgn_features,
+                num_layers=cfg.critic_model.num_layers,
+                dropout=cfg.critic_model.dropout
             )
         else:
             raise ValueError(f"Unknown critic model name: {cfg.critic_model.name}")
@@ -184,7 +164,6 @@ def main(cfg: DictConfig):
         predict_placement=(cfg.training.placement == "predicted"),
         batch_size_collect=cfg.replay_buffer.batch_size_collect_effective,
         batch_size_eval=cfg.replay_buffer.batch_size_eval_effective,
-        spectrum_extractor=spectrum_extractor,
         emb_features=cfg.actor_model.emb_features,
     )
     
@@ -211,7 +190,6 @@ def main(cfg: DictConfig):
     # Trainer
     th.set_float32_matmul_precision("high")
     trainer = gg.training.Trainer(
-        sign_net=sign_net,
         actor_model=actor_model,
         critic_model=critic_model,
         handler=handler,

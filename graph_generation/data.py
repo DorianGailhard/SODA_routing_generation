@@ -191,92 +191,61 @@ class Routing:
         return adj, node_type, route_id
     
     def compute_placement_positions(self):
-        # Extract blockage boundaries
-        blockage_mins = self.blockages_positions  # [B, 2]
-        blockage_sizes = self.blockages_dimensions
-        blockage_maxs = blockage_mins + blockage_sizes
+        blockage_mins = self.blockages_positions
+        blockage_maxs = blockage_mins + self.blockages_dimensions
     
-        # --- 1. Build Hanan grid ---
+        # --- 1. Hanan grid ---
         x_coords = th.cat([
-            blockage_mins[:, 0],
-            blockage_maxs[:, 0],
-            self.init_positions[:, 0],
-            self.target_positions[:, 0]
+            blockage_mins[:, 0], blockage_maxs[:, 0],
+            self.init_positions[:, 0], self.target_positions[:, 0]
         ]).unique().sort().values
     
         y_coords = th.cat([
-            blockage_mins[:, 1],
-            blockage_maxs[:, 1],
-            self.init_positions[:, 1],
-            self.target_positions[:, 1]
+            blockage_mins[:, 1], blockage_maxs[:, 1],
+            self.init_positions[:, 1], self.target_positions[:, 1]
         ]).unique().sort().values
     
-        xx, yy = th.meshgrid(x_coords, y_coords, indexing='xy')  # [Nx, Ny]
+        xx, yy = th.meshgrid(x_coords, y_coords, indexing='xy')
+        grid_positions = th.stack([xx, yy], dim=-1)
+        positions = grid_positions.reshape(-1, 2)   # (P, 2)
     
-        grid_positions = th.stack([xx, yy], dim=-1)  # [Nx, Ny, 2]
+        px = positions[:, 0].unsqueeze(1)   # (P, 1)
+        py = positions[:, 1].unsqueeze(1)   # (P, 1)
+        xmin = blockage_mins[:, 0].unsqueeze(0)   # (1, B)
+        ymin = blockage_mins[:, 1].unsqueeze(0)
+        xmax = blockage_maxs[:, 0].unsqueeze(0)
+        ymax = blockage_maxs[:, 1].unsqueeze(0)
     
-        # Flatten only for vectorized geometric tests
-        positions = grid_positions.reshape(-1, 2)  # [P, 2]
-    
-        # --- 2. Detect points inside blockages ---
-        pos = positions.unsqueeze(1)  # [P, 1, 2]
-        blk_min = blockage_mins.unsqueeze(0)  # [1, B, 2]
-        blk_max = blockage_maxs.unsqueeze(0)  # [1, B, 2]
-    
-        px, py = pos[:, :, 0], pos[:, :, 1]
-        xmin, ymin = blk_min[:, :, 0], blk_min[:, :, 1]
-        xmax, ymax = blk_max[:, :, 0], blk_max[:, :, 1]
-    
-        inside_x = (px > xmin) & (px < xmax)
-        inside_y = (py > ymin) & (py < ymax)
-    
-        inside_any_block = (inside_x & inside_y).any(dim=1)  # [P]
-    
-        # --- 3. Seam detection ---
         tol = 1e-6
+        B = blockage_mins.shape[0]
+        not_same = ~th.eye(B, dtype=th.bool, device=positions.device)
     
-        on_vert = (px - xmin).abs() <= tol
-        on_vert &= (py > ymin) & (py < ymax)
+        # --- 2. Strictly inside a blockage ---
+        inside_any = (
+            (px > xmin) & (px < xmax) &
+            (py > ymin) & (py < ymax)
+        ).any(dim=1)
     
-        on_horiz = (py - ymin).abs() <= tol
-        on_horiz &= (px > xmin) & (px < xmax)
+        # --- 3. Seam between two blockages ---
+        # on_vert[p, b]: p is on left/right edge of b, strictly within its y-span
+        on_vert  = (((px - xmin).abs() <= tol) | ((px - xmax).abs() <= tol)) & \
+                   (py > ymin) & (py < ymax)
     
-        blk_xmin = blockage_mins[:, 0]
-        blk_ymin = blockage_mins[:, 1]
-        blk_xmax = blockage_maxs[:, 0]
-        blk_ymax = blockage_maxs[:, 1]
+        # on_horiz[p, b]: p is on top/bottom edge of b, strictly within its x-span
+        on_horiz = (((py - ymin).abs() <= tol) | ((py - ymax).abs() <= tol)) & \
+                   (px > xmin) & (px < xmax)
     
-        overlap_y = (blk_ymin.unsqueeze(1) <= blk_ymax.unsqueeze(0)) & \
-                    (blk_ymax.unsqueeze(1) >= blk_ymin.unsqueeze(0))
-    
-        overlap_x = (blk_xmin.unsqueeze(1) <= blk_xmax.unsqueeze(0)) & \
-                    (blk_xmax.unsqueeze(1) >= blk_xmin.unsqueeze(0))
-    
-        B = blk_xmin.shape[0]
-        not_same = ~th.eye(B, dtype=th.bool, device=blk_xmin.device)
-    
-        vert_seam_pairs = on_vert.unsqueeze(2) & on_vert.unsqueeze(1)
-        vert_seam_pairs &= overlap_y.unsqueeze(0)
-        vert_seam_pairs &= not_same.unsqueeze(0)
-        vert_seam = vert_seam_pairs.any(dim=2).any(dim=1)
-    
-        horiz_seam_pairs = on_horiz.unsqueeze(2) & on_horiz.unsqueeze(1)
-        horiz_seam_pairs &= overlap_x.unsqueeze(0)
-        horiz_seam_pairs &= not_same.unsqueeze(0)
-        horiz_seam = horiz_seam_pairs.any(dim=2).any(dim=1)
-    
-        seam = vert_seam | horiz_seam
+        vert_seam  = (on_vert.unsqueeze(2)  & on_vert.unsqueeze(1)  & not_same).any(dim=2).any(dim=1)
+        horiz_seam = (on_horiz.unsqueeze(2) & on_horiz.unsqueeze(1) & not_same).any(dim=2).any(dim=1)
     
         # --- 4. Valid mask ---
-        valid_flat = (~inside_any_block) & (~seam)
-    
-        Nx, Ny = xx.shape
-        valid_mask = valid_flat.reshape(Nx, Ny)
+        valid_flat = ~inside_any & ~vert_seam & ~horiz_seam
+        valid_mask = valid_flat.reshape(xx.shape[0], xx.shape[1])
     
         return grid_positions, valid_mask
 
     def get_wirelength(self, adj: SparseTensor, node_type: th.Tensor,
-                   positions_switches: th.Tensor, batch: th.Tensor, test=False) :
+                   positions_switches: th.Tensor, batch: th.Tensor) :
         """
         Vectorized total wirelength computation using batched Manhattan distances.
         Return both wirelength and routelength.
@@ -338,16 +307,15 @@ class Routing:
         total_wirelength += wirelength
         total_routelength += routelength
         
-        # Uncomment to compare the wirelength computed to a reference implementation using A*
-        """if test:
-            wire_two = []
-            
-            for i in range(batch.max().item()+1):
-                wirel = self.compute_wirelength_reference(adj[batch == i, : ][:, batch == i], node_type[batch == i], positions_switches[batch[node_type == 0] == i], self.init_positions, self.target_positions, batch, self.floorplan_dim, self.blockages_positions, self.blockages_dimensions)
-                wire_two.append(wirel)
-            
-            print(f"total_wirelength : {total_wirelength[:10]}")
-            print(f"wire_two : {wire_two[:10]}")"""
+        """# Uncomment to compare the wirelength computed to a reference implementation using A*
+        wire_two = []
+        
+        for i in range(batch.max().item()+1):
+            wirel = self.compute_wirelength_reference(adj[batch == i, : ][:, batch == i], node_type[batch == i], positions_switches[batch[node_type == 0] == i], self.init_positions, self.target_positions, batch, self.floorplan_dim, self.blockages_positions, self.blockages_dimensions)
+            wire_two.append(wirel)
+        
+        print(f"total_wirelength : {total_wirelength[:10]}")
+        print(f"wire_two : {wire_two[:10]}")"""
         
         return total_wirelength, total_routelength
 

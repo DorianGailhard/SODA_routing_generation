@@ -95,13 +95,14 @@ class PPO(Optimizer):
             total_loss_value = (total_loss + policy_loss - entropy_coef * entropy_loss).item() # To avoid a discontinuity when actor is unfrozen
         
         # Add regularization
-        reg_loss = self.reg_logits_coef * (
-            torch.mean(switch_logits**2)
-            + torch.mean(grouped_logits**2)
-            + torch.mean(placement_logits**2)
-        )
-        
-        total_loss = total_loss + reg_loss
+        if step > self.warm_up:
+            reg_loss = self.reg_logits_coef * (
+                torch.mean(switch_logits**2)
+                + torch.mean(grouped_logits**2)
+                + torch.mean(placement_logits**2)
+            )
+            
+            total_loss = total_loss + reg_loss
         
         # --- Diagnostics ---
         with torch.no_grad():

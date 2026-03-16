@@ -3,6 +3,7 @@ import networkx as nx
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from matplotlib.patches import FancyArrowPatch
+import matplotlib.colors as mcolors
 
 import numpy as np
 
@@ -37,7 +38,7 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
         
         rect = patches.Rectangle(
             (x, y), width, height,
-            linewidth=1, edgecolor='black', facecolor='lightblue', alpha=0.7, zorder=-1
+            linewidth=1, edgecolor='black', facecolor='lightblue', alpha=1., zorder=-1
         )
         ax.add_patch(rect)
         
@@ -101,8 +102,14 @@ def draw_styled_network(floorplan_size, blockages_positions, blockages_dimension
         ax.text(nx_val, ny_val, '×', ha='center', va='center', fontsize=12, fontweight='bold', zorder=2)
     
     # Clean main axis
-    ax.set_aspect('equal'); ax.grid(False); ax.set_facecolor('white')
-    ax.set_xticks([]); ax.set_yticks([])
+    ax.set_aspect("equal")
+    ax.grid(False)
+    ax.set_facecolor("white")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_linewidth(1.5)
+        spine.set_edgecolor("black")
     
     # --- INFO PANEL (Side Panel) ---
     ax_info.axis('off')
@@ -327,3 +334,261 @@ def _segment_blocked(p1, p2, block_pos, block_dims):
         return True  # not axis-aligned
 
     return False
+
+
+
+def draw_styled_network_heatmap(
+    floorplan_size,
+    blockages_positions,
+    blockages_dimensions,
+    graph,
+    placement_positions,
+    valid_mask,
+    probs_placement,
+    fig_size=15,
+):
+    """
+    Visualize EDA floorplan with blockages, network graph, and a transparent
+    switch-placement probability heatmap.
+ 
+    Parameters
+    ----------
+    floorplan_size        : (W, H) tuple
+    blockages_positions   : list/array of (x, y) blockage origins
+    blockages_dimensions  : list/array of (w, h) blockage sizes
+    graph                 : networkx graph with node attrs x, y, T, label
+    placement_positions   : array (H, W, 2) — floorplan (x, y) per candidate cell
+    valid_mask            : bool array (Nx*Ny,) — True where a switch can be placed
+    probs_placement       : float array (B, Nx*Ny) — already-normalised probabilities,
+                            one row per switch (dim 0). Flat index i along dim 1
+                            corresponds to placement_positions.reshape(-1, 2)[i].
+                            The heatmap displays max over dim 0: the highest prob
+                            any switch assigns to each position.
+    fig_size              : base figure size
+    """
+ 
+    # ------------------------------------------------------------------ #
+    # 0.  Inputs → numpy                                                  #
+    # ------------------------------------------------------------------ #
+    placement_positions = np.asarray(placement_positions, dtype=float)  # (H, W, 2)
+    valid_mask          = np.asarray(valid_mask,          dtype=bool)   # (Nx*Ny,)
+    probs_placement     = np.asarray(probs_placement,     dtype=float)  # (B, Nx*Ny)
+ 
+    flat_pos  = placement_positions.reshape(-1, 2)          # (Nx*Ny, 2)
+    flat_mask = valid_mask.reshape(-1)                      # (Nx*Ny,)
+ 
+    # Max over switches (dim 0) → one value per position; zero out invalid cells
+    flat_probs = probs_placement.max(axis=0) * flat_mask    # (Nx*Ny,)
+ 
+    # ------------------------------------------------------------------ #
+    # 1.  Figure layout                                                   #
+    # ------------------------------------------------------------------ #
+    floorplan_width, floorplan_height = floorplan_size
+    aspect_ratio = floorplan_width / floorplan_height
+ 
+    if aspect_ratio >= 1:
+        figsize = (fig_size * 1.4, fig_size / aspect_ratio)
+    else:
+        figsize = (fig_size * aspect_ratio * 1.4, fig_size)
+ 
+    fig, (ax, ax_info) = plt.subplots(
+        1, 2, figsize=figsize,
+        gridspec_kw={"width_ratios": [2.5, 1]},
+    )
+ 
+    ax.set_xlim(0, floorplan_width)
+    ax.set_ylim(0, floorplan_height)
+ 
+    # ------------------------------------------------------------------ #
+    # 2.  Heatmap overlay                                                 #
+    # ------------------------------------------------------------------ #
+    # Cell borders: midpoints between consecutive grid lines,
+    # with floorplan edges as outer sentinels — tiles are gapless and overlap-free.
+    xs_sorted = np.sort(np.unique(flat_pos[:, 0]))
+    ys_sorted = np.sort(np.unique(flat_pos[:, 1]))
+    x_borders = np.concatenate([[0],         (xs_sorted[:-1] + xs_sorted[1:]) / 2, [floorplan_width]])
+    y_borders = np.concatenate([[0],         (ys_sorted[:-1] + ys_sorted[1:]) / 2, [floorplan_height]])
+    xi_map = {float(x): i for i, x in enumerate(xs_sorted)}
+    yi_map = {float(y): i for i, y in enumerate(ys_sorted)}
+ 
+    # Plasma colormap with alpha ramp: transparent at p=0, 65% opaque at p=max
+    base_cmap    = plt.cm.plasma
+    cmap_colors  = base_cmap(np.linspace(0, 1, 256))
+    heatmap_cmap = mcolors.LinearSegmentedColormap.from_list("plasma_alpha", cmap_colors)
+ 
+    prob_max = flat_probs.max() if flat_probs.max() > 0 else 1.0
+    norm = mcolors.Normalize(vmin=0.0, vmax=prob_max)
+ 
+    for (cx, cy), prob in zip(flat_pos, flat_probs):
+        if prob <= 0.0:
+            continue
+        ix = xi_map[float(cx)]
+        iy = yi_map[float(cy)]
+        x0, x1 = x_borders[ix], x_borders[ix + 1]
+        y0, y1 = y_borders[iy], y_borders[iy + 1]
+        rect = patches.Rectangle(
+            (x0, y0), x1 - x0, y1 - y0,
+            linewidth=0, facecolor=heatmap_cmap(norm(prob)), zorder=0,
+        )
+        ax.add_patch(rect)
+ 
+    sm = plt.cm.ScalarMappable(cmap=base_cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, fraction=0.03, pad=0.02, location="left")
+    cbar.set_label("Max switch placement probability", fontsize=10, fontweight="bold")
+    cbar.ax.tick_params(labelsize=9)
+    for label in cbar.ax.get_yticklabels():
+        label.set_fontweight("bold")
+    cbar.outline.set_linewidth(2.0)
+ 
+    # ------------------------------------------------------------------ #
+    # 3.  Blockages                                                       #
+    # ------------------------------------------------------------------ #
+    for i, (pos_b, dims) in enumerate(zip(blockages_positions, blockages_dimensions)):
+        x, y = pos_b
+        w, h = dims
+        name = f"Blockage{i}"
+ 
+        rect = patches.Rectangle(
+            (x, y), w, h,
+            linewidth=1, edgecolor="black", facecolor="lightblue", alpha=1.0, zorder=1,
+        )
+        ax.add_patch(rect)
+ 
+        bbox = ax.get_window_extent()
+        pixels_per_unit_x = bbox.width  / floorplan_width
+        pixels_per_unit_y = bbox.height / floorplan_height
+        font_size = min(
+            w * pixels_per_unit_x / (len(name) * 0.8),
+            h * pixels_per_unit_y,
+        ) * 0.9
+        ax.text(
+            x + w / 2, y + h / 2, name,
+            ha="center", va="center",
+            fontsize=font_size, fontweight="bold", color="white", zorder=2,
+        )
+ 
+    # ------------------------------------------------------------------ #
+    # 4.  Nodes                                                           #
+    # ------------------------------------------------------------------ #
+    node_pos        = {}
+    node_colors     = {}
+    node_shapes     = {}
+    switch_nodes    = []
+    switch_pos_list = []
+ 
+    for node in graph.nodes():
+        nx_val    = graph.nodes[node].get("x", 0)
+        ny_val    = graph.nodes[node].get("y", 0)
+        node_type = graph.nodes[node].get("T", 0)
+        node_pos[node] = (nx_val, ny_val)
+ 
+        if node_type == 0:
+            node_colors[node] = "yellow"
+            node_shapes[node] = "o"
+            switch_nodes.append(node)
+            switch_pos_list.append((nx_val, ny_val))
+        elif node_type in (1, 2):
+            node_colors[node] = "brown"
+            node_shapes[node] = "s"
+ 
+    # ------------------------------------------------------------------ #
+    # 5.  Edges (Manhattan routing)                                       #
+    # ------------------------------------------------------------------ #
+    hanan_points = draw_manhattan_paths(
+        ax, graph, node_pos, floorplan_size, blockages_positions, blockages_dimensions
+    )
+ 
+    hanan_x = sorted(set(x for x, y in hanan_points.keys()))
+    hanan_y = sorted(set(y for x, y in hanan_points.keys()))
+    for x in hanan_x:
+        ax.axvline(x=x, color="gray", linestyle="--", linewidth=0.5, alpha=0.3, zorder=-1)
+    for y in hanan_y:
+        ax.axhline(y=y, color="gray", linestyle="--", linewidth=0.5, alpha=0.3, zorder=-1)
+ 
+    for shape, nodes in [
+        ("s", [n for n in graph.nodes() if node_shapes.get(n) == "s"]),
+        ("o", [n for n in graph.nodes() if node_shapes.get(n) == "o"]),
+    ]:
+        if nodes:
+            nx.draw_networkx_nodes(
+                graph, {n: node_pos[n] for n in nodes}, nodelist=nodes,
+                node_color=[node_colors[n] for n in nodes],
+                node_shape=shape, node_size=200, alpha=1,
+                edgecolors="black", ax=ax,
+            )
+ 
+    for node, (nx_val, ny_val) in node_pos.items():
+        ax.annotate(
+            graph.nodes[node]["label"],
+            xy=(nx_val, ny_val), xytext=(7, -7),
+            textcoords="offset points", ha="left", va="top", fontsize=8,
+            bbox=dict(facecolor="white", edgecolor="black", alpha=0.8, boxstyle="round,pad=0.2"),
+            zorder=3,
+        )
+ 
+    for node in switch_nodes:
+        nx_val, ny_val = node_pos[node]
+        ax.text(nx_val, ny_val, "×", ha="center", va="center",
+                fontsize=12, fontweight="bold", zorder=4)
+ 
+    ax.set_aspect("equal")
+    ax.grid(False)
+    ax.set_facecolor("white")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_linewidth(1.5)
+        spine.set_edgecolor("black")
+ 
+    # ------------------------------------------------------------------ #
+    # 6.  Info panel                                                      #
+    # ------------------------------------------------------------------ #
+    ax_info.axis("off")
+ 
+    sw_formatted = "\n".join([f"({x:.3f}, {y:.3f})" for (x, y) in switch_pos_list])
+ 
+    unique_route_pairs = set()
+    for u, v in graph.edges:
+        unique_route_pairs.update(graph.edges[u, v].get("routes", []))
+ 
+    route_paths_text = []
+    for pair in sorted(unique_route_pairs):
+        init_name, target_name = pair
+ 
+        route_edges = [(u, v) for u, v in graph.edges
+                       if pair in graph.edges[u, v].get("routes", [])]
+        temp_sub = nx.DiGraph(route_edges)
+ 
+        start_node = [n for n, d in graph.nodes(data=True) if d.get("label") == init_name]
+        end_node   = [n for n, d in graph.nodes(data=True) if d.get("label") == target_name]
+ 
+        path_str = f"$\\mathbf{{{init_name}}}$"
+        if start_node and end_node:
+            try:
+                sequence = nx.shortest_path(temp_sub, source=start_node[0], target=end_node[0])
+                for n_id in sequence[1:-1]:
+                    path_str += f" $\\to$ {graph.nodes[n_id].get('label', str(n_id))}"
+                path_str += f" $\\to$ $\\mathbf{{{target_name}}}$"
+            except (nx.NetworkXNoPath, nx.NodeNotFound):
+                path_str += f" $\\to$ [broken] $\\to$ $\\mathbf{{{target_name}}}$"
+        else:
+            path_str += f" $\\to$ [?] $\\to$ $\\mathbf{{{target_name}}}$"
+        route_paths_text.append(path_str)
+ 
+    info_str = (
+        f"NETLIST SUMMARY\n"
+        f"{'='*25}\n"
+        f"Total Switches: {len(switch_nodes)}\n"
+        f"Switch Coordinates:\n{sw_formatted or 'None'}\n\n"
+        f"Active Route Paths:\n" + "\n".join(route_paths_text)
+    )
+ 
+    ax_info.text(
+        0, 1.0, info_str,
+        transform=ax_info.transAxes,
+        fontsize=10, va="top", ha="left", family="monospace", linespacing=1.5,
+    )
+ 
+    plt.tight_layout()
+    return fig

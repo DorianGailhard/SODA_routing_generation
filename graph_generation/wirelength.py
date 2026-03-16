@@ -329,9 +329,9 @@ class ManhattanDistanceCalculator:
     
     
 # When placement is predicted by the model, there is a finite number of possibilites, we can precompute the wirelength exactly
-class ManhattanDistanceCalculator_FinitePositions:    
+class ManhattanDistanceCalculator_FinitePositions:
     def __init__(self,
-                 floorplan_dim: Tuple[float, float], 
+                 floorplan_dim: Tuple[float, float],
                  blockages_positions: th.Tensor,    # (B,2)
                  blockages_dimensions: th.Tensor,   # (B,2)
                  placement_positions: th.Tensor,    # (M,2)
@@ -341,145 +341,158 @@ class ManhattanDistanceCalculator_FinitePositions:
         self.width, self.height = floorplan_dim
         self.blockages_positions = blockages_positions.to(device)
         self.blockages_dimensions = blockages_dimensions.to(device)
-        self.placement_positions = placement_positions.reshape(-1, 2).to(device) # Flatten the 2D indexing
+        self.placement_positions = placement_positions.reshape(-1, 2).to(device)
         self.tol = tol
 
-        # Build graph and precompute all distances
+        self.bx_min = self.blockages_positions[:, 0]
+        self.by_min = self.blockages_positions[:, 1]
+        self.bx_max = self.bx_min + self.blockages_dimensions[:, 0]
+        self.by_max = self.by_min + self.blockages_dimensions[:, 1]
+
         self.precomputed_matrix = self._precompute_all_pairs()
 
-    def _segment_blocked(self, p1: th.Tensor, p2: th.Tensor) -> bool:
-        """
-        Check if horizontal/vertical segment between p1 and p2 intersects or is blocked by blockages.
-        Includes seam check (when segment lies on shared edges of blockages).
-        """
-        if self.blockages_positions.numel() == 0:
-            return False
+    def _segments_blocked(self, p1s: th.Tensor, p2s: th.Tensor) -> th.Tensor:
+        E = p1s.shape[0]
+        blocked = th.zeros(E, dtype=th.bool, device=self.device)
+        if self.blockages_positions.numel() == 0 or E == 0:
+            return blocked
     
-        x1, y1 = p1.tolist()
-        x2, y2 = p2.tolist()
+        x1, y1 = p1s[:, 0], p1s[:, 1]
+        x2, y2 = p2s[:, 0], p2s[:, 1]
+        x_min = th.minimum(x1, x2)
+        x_max = th.maximum(x1, x2)
+        y_min = th.minimum(y1, y2)
+        y_max = th.maximum(y1, y2)
     
-        x_min, x_max = min(x1, x2), max(x1, x2)
-        y_min, y_max = min(y1, y2), max(y1, y2)
+        bx_min = self.bx_min  # (B,)
+        bx_max = self.bx_max
+        by_min = self.by_min
+        by_max = self.by_max
+        B = bx_min.shape[0]
+        not_same_b = ~th.eye(B, dtype=th.bool, device=self.device)  # (B, B)
     
-        bx = self.blockages_positions[:, 0]
-        by = self.blockages_positions[:, 1]
-        bw = self.blockages_dimensions[:, 0]
-        bh = self.blockages_dimensions[:, 1]
+        # ---- vertical segments ----
+        is_vert = th.abs(x1 - x2) < self.tol
+        if is_vert.any():
+            ev  = th.where(is_vert)[0]
+            xv  = x1[ev]
+            ymn = y_min[ev]
+            ymx = y_max[ev]
     
-        bx_min, bx_max = bx, bx + bw
-        by_min, by_max = by, by + bh
+            int_x = (bx_min[None, :] < xv[:, None]) & (xv[:, None] < bx_max[None, :])
+            int_y = (by_max[None, :] > ymn[:, None]) & (by_min[None, :] < ymx[:, None])
+            blocked[ev] |= (int_x & int_y).any(dim=1)
     
-        # vertical segment
-        if abs(x1 - x2) < self.tol:
-            x = x1
+            # seam: segment touches border of b_i and b_j, both overlapping the segment y-span
+            # — no need to check b_i/b_j y-overlap separately, it's implied transitively by int_y
+            on_border = ((bx_min[None, :] == xv[:, None]) | (bx_max[None, :] == xv[:, None])) & int_y
+            blocked[ev] |= (on_border.unsqueeze(2) & on_border.unsqueeze(1) & not_same_b).any(dim=2).any(dim=1)
     
-            # crossing through interior
-            intersects_x = (bx_min < x) & (x < bx_max)
-            intersects_y = (by_max > y_min) & (by_min < y_max)
-            if th.any(intersects_x & intersects_y):
-                return True
+        # ---- horizontal segments ----
+        is_horiz = th.abs(y1 - y2) < self.tol
+        if is_horiz.any():
+            eh  = th.where(is_horiz)[0]
+            yh  = y1[eh]
+            xmn = x_min[eh]
+            xmx = x_max[eh]
     
-            # seam: segment exactly on vertical borders
-            on_border = ((bx_min == x) | (bx_max == x)) & intersects_y
-            blocks_on_border = th.where(on_border)[0]
-            for i in range(len(blocks_on_border)):
-                for j in range(i + 1, len(blocks_on_border)):
-                    a, b = blocks_on_border[i].item(), blocks_on_border[j].item()
-                    if (by_min[a] < by_max[b]) and (by_min[b] < by_max[a]):
-                        return True
+            int_y = (by_min[None, :] < yh[:, None]) & (yh[:, None] < by_max[None, :])
+            int_x = (bx_max[None, :] > xmn[:, None]) & (bx_min[None, :] < xmx[:, None])
+            blocked[eh] |= (int_y & int_x).any(dim=1)
     
-        # horizontal segment
-        elif abs(y1 - y2) < self.tol:
-            y = y1
+            # seam: same reasoning as vertical case, b_i/b_j x-overlap implied by int_x
+            on_border = ((by_min[None, :] == yh[:, None]) | (by_max[None, :] == yh[:, None])) & int_x
+            blocked[eh] |= (on_border.unsqueeze(2) & on_border.unsqueeze(1) & not_same_b).any(dim=2).any(dim=1)
     
-            # crossing through interior
-            intersects_y = (by_min < y) & (y < by_max)
-            intersects_x = (bx_max > x_min) & (bx_min < x_max)
-            if th.any(intersects_x & intersects_y):
-                return True
-    
-            # seam: segment exactly on horizontal borders
-            on_border = ((by_min == y) | (by_max == y)) & intersects_x
-            blocks_on_border = th.where(on_border)[0]
-            for i in range(len(blocks_on_border)):
-                for j in range(i + 1, len(blocks_on_border)):
-                    a, b = blocks_on_border[i].item(), blocks_on_border[j].item()
-                    if (bx_min[a] < bx_max[b]) and (bx_min[b] < bx_max[a]):
-                        return True
-    
-        else:
-            return True  # only axis-aligned routing allowed
-    
-        return False
+        blocked[~is_vert & ~is_horiz] = True
+        return blocked
 
-    def _build_graph(self):
-        """
-        Build Manhattan routing graph directly from placement_positions,
-        connecting horizontally/vertically aligned points not blocked.
-        """
-        G = nx.Graph()
-        pts = self.placement_positions.cpu().numpy()
-        M = pts.shape[0]
+    def _build_edge_tensors(self):
+        pts = self.placement_positions   # (M, 2) — the actual valid positions
+        xs_unique = th.unique(pts[:, 0])  # (Mx,) sorted
+        ys_unique = th.unique(pts[:, 1])  # (My,) sorted
+        Mx = xs_unique.shape[0]
+        My = ys_unique.shape[0]
+        N  = Mx * My  # full grid size
 
-        for i in range(M):
-            G.add_node(i, pos=tuple(pts[i]))
+        # ---- Build full grid positions ----
+        # node (i, j) = index i*Mx + j  →  position (xs_unique[j], ys_unique[i])
+        grid_x = xs_unique.repeat(My)                      # (N,) : j cycles fast
+        grid_y = ys_unique.repeat_interleave(Mx)           # (N,) : i cycles slow
+        grid_pts = th.stack([grid_x, grid_y], dim=1)       # (N, 2)
 
-        # Horizontal edges
-        for y in np.unique(pts[:, 1]):
-            mask = np.abs(pts[:, 1] - y) < self.tol
-            xs = pts[mask, 0]
-            idxs = np.where(mask)[0]
-            order = np.argsort(xs)
-            xs_sorted = xs[order]
-            idx_sorted = idxs[order]
-            for k in range(len(xs_sorted) - 1):
-                u, v = idx_sorted[k], idx_sorted[k + 1]
-                p1 = th.tensor(pts[u], device=self.device, dtype=th.float32)
-                p2 = th.tensor(pts[v], device=self.device, dtype=th.float32)
-                if not self._segment_blocked(p1, p2):
-                    G.add_edge(u, v, weight=float(xs_sorted[k + 1] - xs_sorted[k]))
+        # ---- Mark valid grid nodes (exist in placement_positions) ----
+        # (N, M) match matrix
+        diffs = th.abs(grid_pts[:, None, :] - pts[None, :, :])  # (N, M, 2)
+        valid_node = (diffs <= self.tol).all(dim=-1).any(dim=1)  # (N,) bool
 
-        # Vertical edges
-        for x in np.unique(pts[:, 0]):
-            mask = np.abs(pts[:, 0] - x) < self.tol
-            ys = pts[mask, 1]
-            idxs = np.where(mask)[0]
-            order = np.argsort(ys)
-            ys_sorted = ys[order]
-            idx_sorted = idxs[order]
-            for k in range(len(ys_sorted) - 1):
-                u, v = idx_sorted[k], idx_sorted[k + 1]
-                p1 = th.tensor(pts[u], device=self.device, dtype=th.float32)
-                p2 = th.tensor(pts[v], device=self.device, dtype=th.float32)
-                if not self._segment_blocked(p1, p2):
-                    G.add_edge(u, v, weight=float(ys_sorted[k + 1] - ys_sorted[k]))
-        return G
+        # Also build mapping: grid node index → placement_positions index (-1 if invalid)
+        match = (diffs <= self.tol).all(dim=-1)             # (N, M)
+        grid_to_placement = th.where(
+            valid_node,
+            match.float().argmax(dim=1),
+            th.full((N,), -1, dtype=th.long, device=self.device)
+        )
+
+        # ---- Horizontal candidate edges: (i,j) → (i,j+1) ----
+        # All nodes except last column: indices where (index % Mx) != Mx-1
+        all_idx = th.arange(N, device=self.device)
+        not_last_col = (all_idx % Mx) != (Mx - 1)
+        u_h = all_idx[not_last_col]          # (N - My,)
+        v_h = u_h + 1
+
+        # ---- Vertical candidate edges: (i,j) → (i+1,j) ----
+        not_last_row = all_idx < (My - 1) * Mx
+        u_v = all_idx[not_last_row]          # (N - Mx,)
+        v_v = u_v + Mx
+
+        # ---- Concatenate all candidates ----
+        u_all = th.cat([u_h, u_v])
+        v_all = th.cat([v_h, v_v])
+
+        # ---- Filter: both endpoints must be valid grid nodes ----
+        both_valid = valid_node[u_all] & valid_node[v_all]
+        u_all = u_all[both_valid]
+        v_all = v_all[both_valid]
+
+        if u_all.numel() == 0:
+            return (th.zeros(0, dtype=th.long, device=self.device),
+                    th.zeros(0, dtype=th.long, device=self.device),
+                    th.zeros(0, dtype=th.float32, device=self.device))
+
+        # ---- Batch blocked check ----
+        p1s = grid_pts[u_all]   # (E, 2)
+        p2s = grid_pts[v_all]   # (E, 2)
+        keep = ~self._segments_blocked(p1s, p2s)
+
+        # ---- Remap grid indices → placement_positions indices ----
+        src = grid_to_placement[u_all[keep]]
+        dst = grid_to_placement[v_all[keep]]
+        w   = (p2s[keep] - p1s[keep]).abs().sum(dim=1)
+
+        return src, dst, w
+
+    def _floyd_warshall(self, src: th.Tensor, dst: th.Tensor, w: th.Tensor) -> th.Tensor:
+        M   = self.placement_positions.shape[0]
+        dist = th.full((M, M), float("inf"), dtype=th.float32, device=self.device)
+        dist.fill_diagonal_(0.0)
+        dist[src, dst] = th.minimum(dist[src, dst], w)
+        dist[dst, src] = th.minimum(dist[dst, src], w)
+        for k in range(M):
+            dist = th.minimum(dist, dist[:, k:k+1] + dist[k:k+1, :])
+        return dist
 
     def _precompute_all_pairs(self) -> th.Tensor:
-        """
-        Precompute exact distances between all placement_positions using Dijkstra on the grid graph.
-        """
-        G = self._build_graph()
-        M = self.placement_positions.shape[0]
-        dist_matrix = np.full((M, M), np.inf, dtype=np.float32)
-
-        for src in range(M):
-            lengths = nx.single_source_dijkstra_path_length(G, src, weight="weight")
-            for dst, d in lengths.items():
-                dist_matrix[src, dst] = d
-
-        return th.tensor(dist_matrix, device=self.device)
+        src, dst, w = self._build_edge_tensors()
+        return self._floyd_warshall(src, dst, w)
 
     def calculate_distances(self, p1s: th.Tensor, p2s: th.Tensor) -> th.Tensor:
-        """
-        Lookup exact precomputed distances.
-        """
         def match_positions(ps: th.Tensor):
             diffs = th.abs(ps[:, None, :] - self.placement_positions[None, :, :])
             close = (diffs <= self.tol).all(dim=-1)
-            idx = close.float().argmax(dim=1)
+            idx   = close.float().argmax(dim=1)
             valid = close.any(dim=1)
-            idx = th.where(valid, idx, th.full_like(idx, -1))
+            idx   = th.where(valid, idx, th.full_like(idx, -1))
             return idx, valid
 
         idx1, valid1 = match_positions(p1s.to(self.device))
