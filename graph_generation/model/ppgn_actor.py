@@ -7,7 +7,6 @@ from torch_geometric.nn.encoding import PositionalEncoding
 
 from .mlp import MLP
 
-
 class PPGN_actor(Module):
     """Our proposed SparsePPGN model.
 
@@ -35,18 +34,20 @@ class PPGN_actor(Module):
         super().__init__()
         
         # Embedding layers
-        self.init_pos_layer = Linear(init_in_features, emb_features)
-        self.target_pos_layer = Linear(target_in_features, emb_features)
+        self.init_pos_emb_layer = Linear(init_in_features, emb_features)
+        self.target_pos_emb_layer = Linear(target_in_features, emb_features)
         
         self.route_id_emb_layer = PositionalEncoding(emb_features, base_freq=1e-4)
+        self.switch_pos_emb_layer = Linear(switch_in_features, emb_features)
         self.state_condition = Linear(1, 2 * emb_features)
-        self.switch_pos_layer = Linear(switch_in_features, emb_features)
+        self.wirelength_emb_layer = Linear(1, emb_features)
+        self.routelength_per_route_emb_layer = Linear(1, emb_features)
         
         # In layers
         self.init_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
         self.target_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
-        self.switch_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
-        self.route_node_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
+        self.switch_in_mlp = MLP(2*emb_features, [hidden_features, hidden_features])
+        self.route_node_in_mlp = MLP(2*emb_features, [hidden_features, hidden_features])
         self.edge_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.edge_to_predict_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
 
@@ -81,12 +82,18 @@ class PPGN_actor(Module):
                 self.latent_channels * self.H0 * self.W0
             )
     
+            # Project latent vector to spatial map
+            self.switch_placement_latent_to_map = nn.Linear(
+                (num_layers + 1) * hidden_features,
+                self.latent_channels * self.H0 * self.W0
+            )
+    
             # Build upsampling decoder
             conv_layers = []
             in_channels = self.latent_channels
             for i in range(stages):
                 conv_layers.append(nn.Upsample(size=sizes[i], mode="bilinear", align_corners=False))
-                conv_layers.append(nn.Conv2d(in_channels, channel_sizes[i], kernel_size=kernel_sizes[i], padding=kernel_sizes[i]//2))
+                conv_layers.append(nn.Conv2d(in_channels, channel_sizes[i], kernel_size=kernel_sizes[i], padding='same'))
                 conv_layers.append(nn.GELU())
                 in_channels = channel_sizes[i]
             
@@ -110,16 +117,21 @@ class PPGN_actor(Module):
         init_positions,
         target_positions,
         switch_positions,
-        state
+        state,
+        wirelength,
+        routelength_per_route
     ):
         # Embedding
-        init_pos_emb = self.init_pos_layer(init_positions)
-        target_pos_emb = self.target_pos_layer(target_positions)
+        init_pos_emb = self.init_pos_emb_layer(init_positions)
+        target_pos_emb = self.target_pos_emb_layer(target_positions)
+        
+        wirelength_emb = self.wirelength_emb_layer(wirelength.unsqueeze(-1))
+        routelength_per_route_emb = self.routelength_per_route_emb_layer(routelength_per_route.unsqueeze(-1))
         
         # FiLM layer for conditioning on state (-1 for one child, 1 for the other and 0 for unexpanded switches)
         gamma_beta = self.state_condition(state)
         gamma, beta = gamma_beta.chunk(2, dim=-1)
-        switch_pos_emb = gamma * self.switch_pos_layer(switch_positions) + beta
+        switch_pos_emb = gamma * self.switch_pos_emb_layer(switch_positions) + beta
         
         # Positional encoding for route ids
         route_id_emb = self.route_id_emb_layer(route_id)
@@ -147,6 +159,7 @@ class PPGN_actor(Module):
         # Switches
         x_switch = [
             switch_pos_emb,
+            wirelength_emb[batch[node_type == 0]]
         ]
         
         x_switch = th.cat(x_switch, dim=-1)
@@ -157,6 +170,7 @@ class PPGN_actor(Module):
         # Route nodes
         x_route_node = [
             route_id_emb[node_type==3],
+            routelength_per_route_emb[batch[node_type == 3], route_id[node_type==3]]
         ]
         
         x_route_node = th.cat(x_route_node, dim=-1)

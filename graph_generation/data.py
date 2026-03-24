@@ -16,6 +16,7 @@ class Routing:
         self.floorplan_dim = (self.floorplan_dim[0] / normalizing_factor , self.floorplan_dim[1] / normalizing_factor)
         
         self.adj, self.node_type, self.switch_positions, self.init_positions, self.target_positions, self.init_target_pairs = self.routing_to_torch_sparse(routing["graph"])
+        self.n_routes = len(self.init_target_pairs)
         
         self.switch_positions = self.switch_positions / normalizing_factor
         self.init_positions = self.init_positions / normalizing_factor
@@ -243,255 +244,240 @@ class Routing:
         valid_mask = valid_flat.reshape(xx.shape[0], xx.shape[1])
     
         return grid_positions, valid_mask
-
-    def get_wirelength(self, adj: SparseTensor, node_type: th.Tensor,
-                   positions_switches: th.Tensor, batch: th.Tensor) :
-        """
-        Vectorized total wirelength computation using batched Manhattan distances.
-        Return both wirelength and routelength.
-        """
-        def accumulate_distances(p1: th.Tensor, p2: th.Tensor, weights: th.Tensor, batch: th.Tensor, batch_size: int):
-            if p1.numel() == 0 or p1.numel() != p2.numel():
-                return 0.0, 0.0
+    
+    def get_wirelength_and_routelength(self, adj, node_type, positions_switches, batch, route_id):
+        # Computes two costs from the routing graph:
+        #   - total_wirelength: Manhattan distance sum per batch sample (shape: [batch_size])
+        #   - per_route_cost:   Manhattan distance sum per route (shape: [batch_size, n_routes])
+        #
+        # Three edge patterns are considered: switch→route→switch, init→route→switch, switch→route→target
+        # init→route→target are ignored for readability reasons, as they unnecessarily lengthen the function,
+        # while not being useful to the model as they are constant
+        batch_size = batch.max().item() + 1
+        n_routes   = route_id[route_id >= 0].max().item() + 1
+        device     = batch.device
+    
+        total_wirelength = th.zeros(batch_size,           device=device, dtype=th.float)
+        per_route_cost   = th.zeros(batch_size, n_routes, device=device, dtype=th.float)
+    
+        # ── Node-type masks ──────────────────────────────────────────────────────
+        type0, type1, type2, type3 = (node_type == i for i in range(4))
+        n_init, n_target = self.init_positions.size(0), self.target_positions.size(0)
+    
+        batch_switch       = batch[type0]
+        batch_route        = batch[type3]
+        route_ids_of_nodes = route_id[type3]
+    
+        # ── Sparse sub-adjacency blocks ──────────────────────────────────────────
+        adj_s2r, adj_r2s = adj[type0, type3], adj[type3, type0]
+        adj_i2r, adj_r2t = adj[type1, type3], adj[type3, type2]
+    
+        row_s2r, col_s2r, _ = adj_s2r.coo()   # switch → route
+        row_r2s, col_r2s, _ = adj_r2s.coo()   # route  → switch
+        row_i2r, col_i2r, _ = adj_i2r.coo()   # init   → route
+        row_r2t, col_r2t, _ = adj_r2t.coo()   # route  → target
+    
+        # ── Per-route-node lookups: what is connected on each side? ──────────────
+        n_route_nodes = route_ids_of_nodes.size(0)
+    
+        route_to_switch = th.full((n_route_nodes,), -1, dtype=th.long, device=device)
+        route_to_target = th.full((n_route_nodes,), -1, dtype=th.long, device=device)
+        route_to_switch[row_r2s] = col_r2s
+        route_to_target[row_r2t] = col_r2t
+    
+        has_switch_out = route_to_switch >= 0
+        has_target_out = route_to_target >= 0
+        has_switch_in  = th.zeros(n_route_nodes, dtype=th.bool, device=device)
+        has_init_in    = th.zeros(n_route_nodes, dtype=th.bool, device=device)
+        has_switch_in[col_s2r] = True
+        has_init_in[col_i2r]   = True
+    
+        # ── Case 1: Switch → Route → Switch ─────────────────────────────────────
+        row_s2s, col_s2s, _ = (adj_s2r @ adj_r2s).coo()
+        if row_s2s.numel() > 0:
+            dists = self.manhattan_calculator.calculate_distances(positions_switches[row_s2s], positions_switches[col_s2s])
+            total_wirelength.index_add_(0, batch_switch[row_s2s], dists)
+    
+        mask = has_switch_out[col_s2r] & has_switch_in[col_s2r]
+        if mask.any():
+            dists    = self.manhattan_calculator.calculate_distances(positions_switches[row_s2r[mask]],
+                                                                     positions_switches[route_to_switch[col_s2r[mask]]])
+            flat_idx = batch_route[col_s2r[mask]] * n_routes + route_ids_of_nodes[col_s2r[mask]]
+            per_route_cost.view(-1).scatter_add_(0, flat_idx, dists)
+    
+        # ── Case 2: Init → Route → Switch ────────────────────────────────────────
+        row_ir, col_ir, _ = (adj_i2r @ adj_r2s).coo()
+        if row_ir.numel() > 0:
+            dists = self.manhattan_calculator.calculate_distances(self.init_positions[row_ir % n_init], positions_switches[col_ir])
+            total_wirelength.index_add_(0, batch_switch[col_ir], dists)
+    
+        mask = has_switch_out[col_i2r] & has_init_in[col_i2r]
+        if mask.any():
+            dists    = self.manhattan_calculator.calculate_distances(self.init_positions[row_i2r[mask] % n_init],
+                                                                     positions_switches[route_to_switch[col_i2r[mask]]])
+            flat_idx = batch_route[col_i2r[mask]] * n_routes + route_ids_of_nodes[col_i2r[mask]]
+            per_route_cost.view(-1).scatter_add_(0, flat_idx, dists)
+    
+        # ── Case 3: Switch → Route → Target ──────────────────────────────────────
+        row_rt, col_rt, _ = (adj_s2r @ adj_r2t).coo()
+        if row_rt.numel() > 0:
+            dists = self.manhattan_calculator.calculate_distances(positions_switches[row_rt], self.target_positions[col_rt % n_target])
+            total_wirelength.index_add_(0, batch_switch[row_rt], dists)
+    
+        mask = has_target_out[col_s2r] & has_switch_in[col_s2r]
+        if mask.any():
+            dists    = self.manhattan_calculator.calculate_distances(positions_switches[row_s2r[mask]],
+                                                                     self.target_positions[route_to_target[col_s2r[mask]] % n_target])
+            flat_idx = batch_route[col_s2r[mask]] * n_routes + route_ids_of_nodes[col_s2r[mask]]
+            per_route_cost.view(-1).scatter_add_(0, flat_idx, dists)
+    
+        """# Uncomment to compare against A* reference
+        wire_two       = []
+        route_cost_two = []
         
-            dists = self.manhattan_calculator.calculate_distances(p1, p2)
+        for i in range(batch_size):
+            adj_i          = adj[batch == i, :][:, batch == i]
+            node_type_i    = node_type[batch == i]
+            positions_sw_i = positions_switches[batch[node_type == 0] == i]
+            route_id_i     = route_id[batch == i]
         
-            # Pad result to ensure same size as batch
-            wirelength = th.zeros(batch_size, device=batch.device, dtype=th.float)
-            routelength = th.zeros(batch_size, device=batch.device, dtype=th.float)
-            wirelength.scatter_add_(0, batch, dists)
-            routelength.scatter_add_(0, batch, dists * weights.float())
-        
-            return wirelength, routelength
-        
-        total_wirelength = th.zeros(batch.max().item() + 1, device=batch.device, dtype=th.float)
-        total_routelength = th.zeros(batch.max().item() + 1, device=batch.device, dtype=th.float)
-        
-        row, col, _ = adj.coo()
-        type0 = node_type == 0  # switch
-        type1 = node_type == 1  # initiator
-        type2 = node_type == 2  # target
-        type3 = node_type == 3  # route
-        
-        n_init = self.init_positions.size(0)
-        n_target = self.target_positions.size(0)
-        
-        batch_size = batch.max() + 1
-        batch_switch = batch[node_type == 0]
-        
-        # --------- 1. Switch ↔ Switch through route ----------
-        adj_switch = adj[type0, type3] @ adj[type3, type0]
-        row_s2s, col_s2s, n_s2s = adj_switch.coo()
-        
-        wirelength, routelength = accumulate_distances(positions_switches[row_s2s], positions_switches[col_s2s], n_s2s, batch_switch[row_s2s], batch_size)
-        total_wirelength += wirelength
-        total_routelength += routelength
-        
-        # --------- 2. Initiator → Route → Switch (no switch before route) ----------
-        adj_init_to_route = adj[type1, type3]
-        adj_route_to_switch = adj[type3, type0]
-        adj_combined = adj_init_to_route @ adj_route_to_switch
-        row_ir, col_ir, n_ir = adj_combined.coo()
-        
-        wirelength, routelength = accumulate_distances(self.init_positions[row_ir % n_init], positions_switches[col_ir], n_ir, batch_switch[col_ir], batch_size)
-        total_wirelength += wirelength
-        total_routelength += routelength
-        
-        # --------- 3. Switch → Route → Target (no switch after route) ----------
-        adj_switch_to_route = adj[type0, type3]
-        adj_route_to_target = adj[type3, type2]
-        adj_combined = adj_switch_to_route @ adj_route_to_target
-        row_rt, col_rt, n_rt = adj_combined.coo()
-        
-        wirelength, routelength = accumulate_distances(positions_switches[row_rt], self.target_positions[col_rt % n_target], n_rt, batch_switch[row_rt], batch_size)
-        total_wirelength += wirelength
-        total_routelength += routelength
-        
-        """# Uncomment to compare the wirelength computed to a reference implementation using A*
-        wire_two = []
-        
-        for i in range(batch.max().item()+1):
-            wirel = self.compute_wirelength_reference(adj[batch == i, : ][:, batch == i], node_type[batch == i], positions_switches[batch[node_type == 0] == i], self.init_positions, self.target_positions, batch, self.floorplan_dim, self.blockages_positions, self.blockages_dimensions)
+            wirel, per_route = self.compute_wirelength_reference(
+                adj_i, node_type_i, positions_sw_i, batch,
+                self.floorplan_dim, self.blockages_positions, self.blockages_dimensions,
+                n_routes, route_id_i
+            )
             wire_two.append(wirel)
+            route_cost_two.append(per_route)
+        
+        route_cost_two = th.stack(route_cost_two)  # (batch_size, n_routes)
         
         print(f"total_wirelength : {total_wirelength[:10]}")
-        print(f"wire_two : {wire_two[:10]}")"""
-        
-        return total_wirelength, total_routelength
-
-
-    def compute_wirelength_reference(self, adj, node_type, positions_switches, init_positions, target_positions, batch,
-                                 floorplan_size, blockages_positions, blockages_dimensions):
-        """
-        Returns: (total_length, edge_lengths) where edge_lengths is dict {(u,v): length}
-        Policy: if an edge cannot be routed (no path), its length is np.inf and total_length will become np.inf.
-                Change policy if you prefer raising or skipping unreachable edges.
-        """
-        G = self.torch_sparse_to_routing_wirelength(adj, node_type, positions_switches)
-        
-        pos = {}
-        
-        for node in G.nodes():
-            # Get position from node attributes
-            x = G.nodes[node].get('x', 0)
-            y = G.nodes[node].get('y', 0)
-            
-            pos[node] = (x, y)
-        
-        blockages_positions = blockages_positions.cpu().numpy()
-        blockages_dimensions = blockages_dimensions.cpu().numpy()
-        return draw_manhattan_paths(None, G, pos, floorplan_size, blockages_positions, blockages_dimensions)
+        print(f"wire_two         : {wire_two[:10]}")
+        print(f"per_route_cost   : {per_route_cost[:10]}")
+        print(f"route_cost_two   : {route_cost_two[:10]}")"""
     
-    def torch_sparse_to_routing_wirelength(self, adj_matrix, node_type, positions_switches):
+        return total_wirelength, per_route_cost
+
+    def compute_wirelength_reference(self, adj, node_type, positions_switches, batch,
+                                 floorplan_size, blockages_positions, blockages_dimensions, n_routes, route_id):
+        G   = self.torch_sparse_to_routing_wirelength(adj, node_type, positions_switches, route_id, n_routes)
+        pos = {node: (G.nodes[node].get('x', 0), G.nodes[node].get('y', 0)) for node in G.nodes()}
+    
+        return draw_manhattan_paths_reference(G, pos, floorplan_size,
+                                              blockages_positions.cpu().numpy(),
+                                              blockages_dimensions.cpu().numpy(),
+                                              n_routes)
+    
+    def torch_sparse_to_routing_wirelength(self, adj_matrix, node_type, positions_switches, route_id, n_routes):
         routing = nx.DiGraph()
-        
-        # Get positions
+    
         positions = th.zeros((node_type.size(0), 2), device=self.device)
         positions[node_type == 0] = positions_switches
         positions[node_type == 1] = self.init_positions
         positions[node_type == 2] = self.target_positions
-        
-        # Create nodes
+    
         type_for_label = {0: "switch", 1: "init", 2: "target"}
         node_indices = th.where(node_type != 3)[0]
         node_attrs = {
             i.item(): {
-                'T': node_type[i].item(),
-                'x': positions[i][0].item(),
-                'y': positions[i][1].item(),
+                'T':     node_type[i].item(),
+                'x':     positions[i][0].item(),
+                'y':     positions[i][1].item(),
                 'label': type_for_label[node_type[i].item()] + str((node_type[:i] == node_type[i]).sum().item())
             } for i in node_indices
         }
-        
         routing.add_nodes_from(node_attrs.items())
-        
-        # Find route nodes (type 3)
+    
         row, col, _ = adj_matrix.coo()
-        
-        route_nodes = th.where(node_type == 3)[0]
-        processed_routes = {}
-        
-        # Process route nodes
-        for route_node in route_nodes:
-            route_node = route_node.item()
-            
-            neighbor_in = row[col == route_node][0].item()
-            neighbor_out = col[row == route_node][0].item()
-            
-            # Update processed routes
-            edge = (neighbor_in, neighbor_out) # edge in the graph with collapsed route nodes
-            
-            processed_routes.setdefault(edge, [])
-        
-        # Add edges
-        for (u, v), routes in processed_routes.items():
-            routing.add_edge(u, v)
-            
+    
+        for route_node in th.where(node_type == 3)[0]:
+            r            = route_node.item()
+            neighbor_in  = row[col == r][0].item()
+            neighbor_out = col[row == r][0].item()
+            rid          = route_id[r].item() % n_routes
+            if routing.has_edge(neighbor_in, neighbor_out):
+                routing.edges[neighbor_in, neighbor_out]['route_ids'].append(rid)
+            else:
+                routing.add_edge(neighbor_in, neighbor_out, route_ids=[rid])
+    
         return routing
         
-def draw_manhattan_paths(ax, graph, pos, floorplan_size, blockages_positions, blockages_dimensions):
+def draw_manhattan_paths_reference(graph, pos, floorplan_size, blockages_positions, blockages_dimensions, n_routes):
     """
-    Draw Manhattan paths using a Hanan grid formed by node and blockage corners.
-    Vectorized blockage-aware path routing.
+    Reference wirelength computation using A* on a Hanan grid.
+    Returns total wirelength (float) and per_route_cost (tensor of shape (n_routes,)).
     """
     width, height = floorplan_size
-    
-    # 1. Hanan grid lines from node and blockage corners
-    node_coords = np.array(list(pos.values()))
-    blockages_positions = np.array(blockages_positions)
+
+    # ── Hanan grid lines from node and blockage corners ──────────────────────
+    node_coords          = np.array(list(pos.values()))
+    blockages_positions  = np.array(blockages_positions)
     blockages_dimensions = np.array(blockages_dimensions)
-    
+
     x_lines = node_coords[:, 0]
     y_lines = node_coords[:, 1]
-    
+
     if blockages_positions.size > 0:
-        x_bl = blockages_positions[:, 0]
-        y_bl = blockages_positions[:, 1]
-        w_bl = blockages_dimensions[:, 0]
-        h_bl = blockages_dimensions[:, 1]
-        
+        x_bl, y_bl = blockages_positions[:, 0], blockages_positions[:, 1]
+        w_bl, h_bl = blockages_dimensions[:, 0], blockages_dimensions[:, 1]
         x_lines = np.concatenate([x_lines, x_bl, x_bl + w_bl])
         y_lines = np.concatenate([y_lines, y_bl, y_bl + h_bl])
-    
+
     x_lines = np.unique(x_lines)
     y_lines = np.unique(y_lines)
-    
-    # 2. Hanan point grid
-    xv, yv = np.meshgrid(x_lines, y_lines)
+
+    # ── Hanan point grid, excluding blockage interiors ───────────────────────
+    xv, yv       = np.meshgrid(x_lines, y_lines)
     hanan_points = np.column_stack((xv.ravel(), yv.ravel()))
-    
-    # 3. Vectorized blockage interior check
+
     if blockages_positions.size > 0:
-        hp = hanan_points[:, None, :]  # (P, 1, 2)
-        bl = blockages_positions[None, :, :]  # (1, B, 2)
-        tr = bl + blockages_dimensions[None, :, :]  # (1, B, 2)
-    
+        hp   = hanan_points[:, None, :]
+        bl   = blockages_positions[None, :, :]
+        tr   = bl + blockages_dimensions[None, :, :]
         in_x = (hp[:, :, 0] > bl[:, :, 0]) & (hp[:, :, 0] < tr[:, :, 0])
         in_y = (hp[:, :, 1] > bl[:, :, 1]) & (hp[:, :, 1] < tr[:, :, 1])
-        inside_any = np.any(in_x & in_y, axis=1)  # shape: (P,)
-    
-        allowed = ~inside_any
-        hanan_points = hanan_points[allowed]
+        hanan_points = hanan_points[~np.any(in_x & in_y, axis=1)]
 
-    # 4. Build graph
+    # ── Build Hanan graph ────────────────────────────────────────────────────
     hanan_graph = nx.Graph()
-    point_dict = {(x, y): idx for idx, (x, y) in enumerate(hanan_points)}
-    for pt in point_dict:
-        hanan_graph.add_node(pt)
+    point_dict  = {(x, y): idx for idx, (x, y) in enumerate(hanan_points)}
+    hanan_graph.add_nodes_from(point_dict)
 
-    # 5. Build horizontal edges
     for x in x_lines:
-        y_candidates = hanan_points[hanan_points[:, 0] == x][:, 1]
-        y_sorted = np.sort(y_candidates)
-        y_pairs = np.column_stack((y_sorted[:-1], y_sorted[1:]))
-        for y1, y2 in y_pairs:
-            p1, p2 = (x, y1), (x, y2)
-            if not _segment_blocked(p1, p2, blockages_positions, blockages_dimensions):
-                hanan_graph.add_edge(p1, p2, weight=abs(y2 - y1))
+        y_sorted = np.sort(hanan_points[hanan_points[:, 0] == x][:, 1])
+        for y1, y2 in zip(y_sorted, y_sorted[1:]):
+            if not _segment_blocked((x, y1), (x, y2), blockages_positions, blockages_dimensions):
+                hanan_graph.add_edge((x, y1), (x, y2), weight=abs(y2 - y1))
 
-    # 6. Build vertical edges
     for y in y_lines:
-        x_candidates = hanan_points[hanan_points[:, 1] == y][:, 0]
-        x_sorted = np.sort(x_candidates)
-        x_pairs = np.column_stack((x_sorted[:-1], x_sorted[1:]))
-        for x1, x2 in x_pairs:
-            p1, p2 = (x1, y), (x2, y)
-            if not _segment_blocked(p1, p2, blockages_positions, blockages_dimensions):
-                hanan_graph.add_edge(p1, p2, weight=abs(x2 - x1))
+        x_sorted = np.sort(hanan_points[hanan_points[:, 1] == y][:, 0])
+        for x1, x2 in zip(x_sorted, x_sorted[1:]):
+            if not _segment_blocked((x1, y), (x2, y), blockages_positions, blockages_dimensions):
+                hanan_graph.add_edge((x1, y), (x2, y), weight=abs(x2 - x1))
 
-    # 7. Route each edge using A* and draw
-    hanan_array = np.array(list(point_dict.keys()))
-    wirelength = 0
-    
+    # ── Route each edge via A* ───────────────────────────────────────────────
+    hanan_array    = np.array(list(point_dict.keys()))
+    wirelength     = 0.0
+    per_route_cost = th.zeros(n_routes, dtype=th.float)
+
     for u, v in graph.edges():
-        p_start = np.array(pos[u])
-        p_end = np.array(pos[v])
+        p_start    = np.array(pos[u])
+        p_end      = np.array(pos[v])
+        start_node = tuple(hanan_array[np.argmin(np.abs(hanan_array - p_start).sum(axis=1))])
+        end_node   = tuple(hanan_array[np.argmin(np.abs(hanan_array - p_end  ).sum(axis=1))])
 
-        # Snap to nearest Hanan points using vectorized distance
-        dists_start = np.abs(hanan_array - p_start).sum(axis=1)
-        dists_end = np.abs(hanan_array - p_end).sum(axis=1)
-
-        start_node = tuple(hanan_array[np.argmin(dists_start)])
-        end_node = tuple(hanan_array[np.argmin(dists_end)])
-        
         try:
-            path = nx.astar_path(
-                hanan_graph, start_node, end_node,
-                heuristic=lambda a, b: abs(a[0] - b[0]) + abs(a[1] - b[1])
-            )
-            # path is a list of coordinate tuples [(x1, y1), (x2, y2), ...]
-            length = sum(
-                abs(x1 - x2) + abs(y1 - y2)
-                for (x1, y1), (x2, y2) in zip(path, path[1:])
-            )
-            
-            wirelength += length
+            path   = nx.astar_path(hanan_graph, start_node, end_node,
+                                   heuristic=lambda a, b: abs(a[0]-b[0]) + abs(a[1]-b[1]))
+            length = sum(abs(x1-x2) + abs(y1-y2) for (x1,y1),(x2,y2) in zip(path, path[1:]))
         except nx.NetworkXNoPath:
             continue
-        
-    return wirelength
-        
 
+        wirelength += length
+        for rid in graph.edges[u, v]['route_ids']:
+            per_route_cost[rid] += length
+
+    return wirelength, per_route_cost
 
 def _segment_blocked(p1, p2, block_pos, block_dims):
     x1, y1 = p1

@@ -2,6 +2,8 @@ import torch as th
 from torch_geometric.typing import SparseTensor
 import math
 
+from .handler.handler_utils import Batch
+
 class ReplayBuffer:
     def __init__(self, batch_size_collect, batch_size_eval, critic_target, gamma=0.99, lambda_=0.95):
         # --- Hyperparameters ---
@@ -21,6 +23,8 @@ class ReplayBuffer:
         self.chosen_routes = []
         self.chosen_placement_true = []
         self.state = []
+        self.wirelength = []
+        self.routelength_per_route = []
         
         # --- Scalars/tensors for RL training signals ---
         self.rewards = []
@@ -62,6 +66,8 @@ class ReplayBuffer:
             self.node_type.append(g.node_type)
             self.route_id.append(g.route_id)
             self.switch_positions.append(g.switch_positions)
+            self.wirelength.append(g.wirelength)
+            self.routelength_per_route.append(g.routelength_per_route)
             
             self.routes_two_steps.append(a.routes_two_steps)
             self.routes_three_steps.append(a.routes_three_steps)
@@ -69,6 +75,7 @@ class ReplayBuffer:
             self.chosen_routes.append(a.chosen_routes)
             self.chosen_placement_true.append(a.chosen_placement)
             self.state.append(a.state)
+            
     
     def collate(self):
         """
@@ -200,6 +207,8 @@ class ReplayBuffer:
         self.switch_expansion_true = th.cat(self.switch_expansion_true, dim=0)
         self.chosen_placement_true = th.cat(self.chosen_placement_true, dim=0)
         self.state = th.cat(self.state, dim=0)
+        self.wirelength = th.cat(self.wirelength, dim=0)
+        self.routelength_per_route = th.cat(self.routelength_per_route, dim=0)
         
         # Minibatching
         self.num_batches = int(self.batch.max().item() + 1)
@@ -238,6 +247,8 @@ class ReplayBuffer:
         switch_exp_sub = self.switch_expansion_true[mask_nodes_type0]
         chosen_place_sub = self.chosen_placement_true[mask_nodes_type0]
         state_sub = self.state[mask_nodes_type0]
+        wirelength_sub = self.wirelength[selected_batches]
+        routelength_per_route_sub = self.routelength_per_route[selected_batches]
     
         # Remap routes
         routes_mask = th.isin(self.batch[self.routes_two_steps[:, 0, 0]], selected_batches)
@@ -264,21 +275,23 @@ class ReplayBuffer:
         returns_sub = self.returns[selected_batches]
         last_step_sub = self.last_step_flag[selected_batches]
         
-        # --- Return collated PyG Batch + signals ---
-        return {
-            "batch": batch_sub,
-            "adj": adj_sub,
-            "node_type": node_type_sub,
-            "routes_two_steps": routes_two_sub,
-            "routes_three_steps": routes_three_sub,
-            "route_id": route_id_sub,
-            "switch_positions": switch_pos_sub,
-            "switch_expansion_true": switch_exp_sub,
-            "chosen_routes_true": chosen_routes_sub,
-            "chosen_placement_true": chosen_place_sub,
-            "state": state_sub,
-            "last_step_flag": last_step_sub
-        }, values_sub, log_probs_sub, advantages_sub, returns_sub, (math.sqrt(self.returns_var) + 1e-8) # var is useful for logging
+        # --- Return collated Batch + signals ---
+        return Batch(
+            batch=batch_sub,
+            adj=adj_sub,
+            node_type=node_type_sub,
+            routes_two_steps=routes_two_sub,
+            routes_three_steps=routes_three_sub,
+            route_id=route_id_sub,
+            switch_positions=switch_pos_sub,
+            switch_expansion_true=switch_exp_sub,
+            chosen_routes_true=chosen_routes_sub,
+            chosen_placement_true=chosen_place_sub,
+            state=state_sub,
+            wirelength=wirelength_sub,
+            routelength_per_route=routelength_per_route_sub,
+            last_step_flag=last_step_sub,
+        ), values_sub, log_probs_sub, advantages_sub, returns_sub, (math.sqrt(self.returns_var) + 1e-8) # var is useful for logging
     
     
     def update_running_stats(self, x):
@@ -320,6 +333,8 @@ class ReplayBuffer:
         self.chosen_routes = []
         self.chosen_placement_true = []
         self.state = []
+        self.wirelength = []
+        self.routelength_per_route = []
         
         # --- Scalars/tensors for RL training signals ---
         self.rewards = []

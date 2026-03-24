@@ -24,18 +24,23 @@ replay_buffer:
 training:
   placement: predicted
   depth_episode: 4
+  num_steps: 50_000 # infinite
+  log_interval: 10
+  
   actor_lr: 1e-4
   critic_lr: 1e-4
   regularization_logits: 0. # 0 for no regularization
   clip_grad_norm: 0.5 # 'null' if no gradient clip
-  num_steps: 10_000 # infinite
-  log_interval: 10
+  
+  policy_mixing_strength: 0. # For switch and route choices, probs become "(1 - coef) * policy + coef * uniform
+  policy_mixing_blur_sigma: 0. # For placement, blur the logits to avoid collapse, it is the std for the gaussian kernel
+  
   save_checkpoint: False
   resume: False # if True, resume from last checkpoint, if number, resume from that step
 
 validation:
   interval: 50
-  first_step: 100
+  first_step: 50
   
 actor_model:
   name: ppgn
@@ -44,17 +49,17 @@ actor_model:
   ppgn_features: 32
   num_layers: 5
   dropout: 0.
-  latent_map_size: 8
+  latent_map_size: 4
   latent_channels: 32
-  kernel_sizes: [3, 1]
-  channel_sizes: [16, 1]
+  kernel_sizes: [3, 3]
+  channel_sizes: [16, 8]
   
 critic_model:
   name: ppgn
   emb_features: 32
   hidden_features: 128
   ppgn_features: 64
-  num_layers: 4
+  num_layers: 5
   dropout: 0.
 
 debugging: False

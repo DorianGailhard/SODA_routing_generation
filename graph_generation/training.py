@@ -16,7 +16,7 @@ import torch.nn as nn
 import numpy as np
 
 from .replay_buffer import ReplayBuffer
-from .visualization import draw_styled_network, draw_styled_network_heatmap
+from .visualization import draw_styled_network
 
 
 class Trainer:
@@ -304,7 +304,7 @@ class Trainer:
             
             # Add metrics for returns
             logs["returns_mean"] = returns.mean().item() * returns_std # Unnormalize
-            logs["returns_std"] = returns_std
+            logs["returns_std"] = returns.std().item() * returns_std
             
             # Add metrics for logits
             logs["switch_logit_abs_max"] = switch_logits.abs().max().item()
@@ -346,8 +346,7 @@ class Trainer:
             
             critic_grad_norm = th.nn.utils.clip_grad_norm_(self.critic_model.parameters(), max_norm=max_norm).item()
             logs["critic_grad_norm"] = critic_grad_norm
-            
-    
+           
         # Optimization step after accumulating all gradients
         self.optimizer.step()
         
@@ -401,8 +400,10 @@ class Trainer:
         test_results["example"] = fig
         plt.close(fig)
         
-        fig = draw_styled_network_heatmap(routing["floorplan_size"], routing["blockages_positions"], routing["blockages_dimensions"], routing["graph"],
-                                          self.routing.placement_positions.cpu().numpy(), self.routing.valid_mask.cpu().numpy(), routing["probs_placement"])
+        fig = draw_styled_network(routing["floorplan_size"], routing["blockages_positions"], routing["blockages_dimensions"], routing["graph"],
+                                  placement_positions=self.routing.placement_positions.cpu().numpy(),
+                                  valid_mask=self.routing.valid_mask.cpu().numpy(),
+                                  probs_placement=routing["probs_placement"])
         test_results["heatmap"] = fig
         plt.close(fig)
         

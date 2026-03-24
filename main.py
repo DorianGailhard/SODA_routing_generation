@@ -56,6 +56,7 @@ def main(cfg: DictConfig):
     
     if cfg.debugging:
         os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
+        os.environ["TORCH_USE_CUDA_DSA"] = "1"
         
     # --- Config check ---
     if not cfg.replay_buffer.critic_target in ['gae', 'monte_carlo']:
@@ -92,7 +93,7 @@ def main(cfg: DictConfig):
         )
         
     # Fix seeds — make them different per rank to diversify data collection across processes
-    seed = 42 + local_rank
+    seed = 1 + local_rank
     random.seed(seed)
     np.random.seed(seed)
     th.manual_seed(seed)
@@ -162,9 +163,14 @@ def main(cfg: DictConfig):
     # Object that will handle everything regarding the hierarchical pipeline
     handler = gg.Handler(
         predict_placement=(cfg.training.placement == "predicted"),
+        
         batch_size_collect=cfg.replay_buffer.batch_size_collect_effective,
         batch_size_eval=cfg.replay_buffer.batch_size_eval_effective,
+        
         emb_features=cfg.actor_model.emb_features,
+        
+        policy_mixing_strength=cfg.training.policy_mixing_strength,
+        policy_mixing_blur_sigma=cfg.training.policy_mixing_blur_sigma,
     )
     
     # Policy update

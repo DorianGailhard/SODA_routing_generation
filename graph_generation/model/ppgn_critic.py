@@ -28,18 +28,20 @@ class PPGN_critic(Module):
         super().__init__()
 
         # Embedding layers
-        self.init_pos_layer = Linear(init_in_features, emb_features)
-        self.target_pos_layer = Linear(target_in_features, emb_features)
+        self.init_pos_emb_layer = Linear(init_in_features, emb_features)
+        self.target_pos_emb_layer = Linear(target_in_features, emb_features)
         
         self.route_id_emb_layer = PositionalEncoding(emb_features, base_freq=1e-4)
+        self.switch_pos_emb_layer = Linear(switch_in_features, emb_features)
         self.state_condition = Linear(1, 2 * emb_features)
-        self.switch_pos_layer = Linear(switch_in_features, emb_features)
+        self.wirelength_emb_layer = Linear(1, emb_features)
+        self.routelength_per_route_emb_layer = Linear(1, emb_features)
         
         # In layers
         self.init_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
         self.target_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
-        self.switch_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
-        self.route_node_in_mlp = MLP(emb_features, [hidden_features, hidden_features])
+        self.switch_in_mlp = MLP(2*emb_features, [hidden_features, hidden_features])
+        self.route_node_in_mlp = MLP(2*emb_features, [hidden_features, hidden_features])
         self.edge_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
         self.edge_to_predict_in_mlp = MLP(2 * emb_features, [hidden_features, hidden_features])
 
@@ -67,16 +69,21 @@ class PPGN_critic(Module):
         init_positions,
         target_positions,
         switch_positions,
-        state
+        state,
+        wirelength,
+        routelength_per_route
     ):
         # Embedding
-        init_pos_emb = self.init_pos_layer(init_positions)
-        target_pos_emb = self.target_pos_layer(target_positions)
+        init_pos_emb = self.init_pos_emb_layer(init_positions)
+        target_pos_emb = self.target_pos_emb_layer(target_positions)
+        
+        wirelength_emb = self.wirelength_emb_layer(wirelength.unsqueeze(-1))
+        routelength_per_route_emb = self.routelength_per_route_emb_layer(routelength_per_route.unsqueeze(-1))
         
         # FiLM layer for conditioning on state (-1 for one child, 1 for the other and 0 for unexpanded switches)
         gamma_beta = self.state_condition(state)
         gamma, beta = gamma_beta.chunk(2, dim=-1)
-        switch_pos_emb = gamma * self.switch_pos_layer(switch_positions) + beta
+        switch_pos_emb = gamma * self.switch_pos_emb_layer(switch_positions) + beta
         
         # Positional encoding for route ids
         route_id_emb = self.route_id_emb_layer(route_id)
@@ -104,6 +111,7 @@ class PPGN_critic(Module):
         # Switches
         x_switch = [
             switch_pos_emb,
+            wirelength_emb[batch[node_type == 0]]
         ]
         
         x_switch = th.cat(x_switch, dim=-1)
@@ -114,6 +122,7 @@ class PPGN_critic(Module):
         # Route nodes
         x_route_node = [
             route_id_emb[node_type==3],
+            routelength_per_route_emb[batch[node_type == 3], route_id[node_type==3]]
         ]
         
         x_route_node = th.cat(x_route_node, dim=-1)
@@ -144,7 +153,6 @@ class PPGN_critic(Module):
         ].expand(2, -1)
         edge_index_ext = th.cat([self_loop_index, edge_index], dim=1)
         
-        # The check
         x = th.zeros(node_type.size(0), x_init.size(1), device=x_init.device)
 
         # Change the indices so they correspond to the indices of the graph
@@ -230,17 +238,28 @@ class PPGN_critic(Module):
 class SparsePPGNLayer(Module):
     def __init__(self, hidden_features, ppgn_features):
         super().__init__()
-        self.mlp1 = MLP(hidden_features, [hidden_features, ppgn_features])
-        self.mlp2 = MLP(hidden_features, [hidden_features, ppgn_features])
-        self.mlp3 = MLP(hidden_features + ppgn_features, [hidden_features, hidden_features])
+
+        self.mlp1 = MLP(
+            in_features=hidden_features,
+            hidden_features=[hidden_features, ppgn_features],
+        )
+        self.mlp2 = MLP(
+            in_features=hidden_features,
+            hidden_features=[hidden_features, ppgn_features],
+        )
+        self.mlp3 = MLP(
+            in_features=hidden_features + ppgn_features,
+            hidden_features=[hidden_features, hidden_features],
+        )
 
     def forward(self, x, triangle_index, norm_factor):
         m1 = self.mlp1(x)
         m2 = self.mlp2(x)
-        if triangle_index is not None:
-            m = scatter(m1[triangle_index[0]] * m2[triangle_index[1]], triangle_index[2], dim=0)
-            m = m * norm_factor[:, None]
-        else:
-            m = th.zeros_like(x)
+
+        m = scatter(
+            m1[triangle_index[0]] * m2[triangle_index[1]], triangle_index[2], dim=0
+        )
+        m = m * norm_factor[:, None]
+
         x = self.mlp3(th.cat([x, m], dim=-1))
         return x
