@@ -1,0 +1,22 @@
+name: PPO
+pretrained_checkpoint: pretrain_24_ppo.pt
+
+parameters:
+  n_trajectories: 8192 # Episodes collected per rank; balanced over floorplans
+  cpu_workers: 9 # Number of CPU workers producing PPO GPU requests
+
+  return_estimator: monte_carlo # monte_carlo or gae
+  gae_lambda: 0.95 # Bias/variance tradeoff for GAE only
+  normalize_advantages: True # Normalize advantages using per-floorplan EWMA statistics
+  advantage_ewma_decay: 0.9 # Per-floorplan advantage-normalization EWMA
+
+  clip_coef: 0.01 # Clips the current/proximal policy ratio
+  proximal_ewma_decay: 0.889 # Paper default (proximal-policy center of mass of about 8 updates)
+  imp_samp_max: 100.0 # Clips only extreme stale-data importance ratios for PPO-EWMA stability
+  value_coef: 0.5 # Weight of value MSE loss
+  entropy_coef: 0.05 # Exploration bonus weight
+
+  timeout_ms: 10.0 # Maximum wait in milliseconds to fill an inference batch
+
+replay_buffer:
+  epochs_per_rollout: 1 # Times each on-policy transition is trained before being discarded

@@ -1,0 +1,8 @@
+# @package _global_
+defaults:
+  - override /dataset: finetuning_instance_04
+  - override /algo: MCTS
+  - _self_
+
+name: mcts_finetuning_instance_04_pretrained
+pretrained: true

@@ -1,0 +1,13 @@
+name: classical
+pretrained_checkpoint: null
+
+parameters:
+  strategy: genetic
+  cpu_workers: 11 # Worker processes per rank evaluating candidate sequences
+  population_size: 18_000 # Complete action sequences evaluated per rank and collection
+  mutation_rate: 0.05 # Probability of replacing each inherited decision
+  random_fraction: 0.10 # Fraction of fully random candidates
+  crossover_rate: 0.90 # Probability of one-point crossover
+  tournament_size: 4 # Number of parents competing in each fitness tournament
+  parent_pool_size: 64 # Elite sequences retained per floorplan
+  timeout_ms: 1.0 # Maximum wait in milliseconds to fill an inference batch

@@ -1,0 +1,28 @@
+name: MCTS
+pretrained_checkpoint: pretrain_24_mcts.pt
+
+parameters:
+  n_simulations: 800 # Search simulations per move during data collection
+  n_simulations_test: 800 # Search simulations per move during validation
+  value_coef: 0.5 # Weight of quantile value loss
+  value_quantiles: 8 # Number of predicted quantiles; search uses the mean of the top 25%
+  
+  n_trajectories: 2048 # Episodes collected per rank; balanced over floorplans
+  cpu_workers: 11 # Number of CPU workers producing MCTS GPU requests
+  timeout_ms: 10. # Maximum wait in milliseconds to fill an inference batch
+  
+  max_in_flight_fraction: 0.08 # In-flight simulation cap as a fraction of the search budget; 0 means one at a time
+  result_wait_timeout_ms: 30. # Maximum worker wait in milliseconds before processing a partial result batch
+  virtual_loss: 0.1 # Temporary Q penalty discouraging concurrent simulations from revisiting an in-flight branch
+
+  gumbel:
+    scale: 1.0 # Root Gumbel noise scale during collection; 1 uses standard Gumbel noise
+    scale_test: 0.0 # Root Gumbel noise scale during validation; 0 disables noise
+    max_num_considered_actions: 128 # Maximum root candidates retained for Gumbel sequential halving
+    c_visit: 50. # Visit-count offset in the normalized-Q multiplier (c_visit + max_visits) * c_scale
+    c_scale: 0.01 # Overall multiplier for normalized completed Q values
+    improvement_step_size: 0.25 # Step size for both policy and value
+
+replay_buffer:
+  memory: 2 # Number of complete recent collections retained
+  expected_replays_per_sample: 5. # Expected times a transition is trained before eviction

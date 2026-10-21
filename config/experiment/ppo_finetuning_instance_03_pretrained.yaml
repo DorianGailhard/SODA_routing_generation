@@ -1,0 +1,8 @@
+# @package _global_
+defaults:
+  - override /dataset: finetuning_instance_03
+  - override /algo: PPO
+  - _self_
+
+name: ppo_finetuning_instance_03_pretrained
+pretrained: true

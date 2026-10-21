@@ -1,0 +1,10 @@
+name: classical
+pretrained_checkpoint: null
+
+parameters:
+  strategy: random
+  cpu_workers: 11 # Worker processes per rank evaluating candidate sequences
+  population_size: 18_000 # Complete action sequences evaluated per rank and collection
+  mutation_rate: 0.0 # Sample every decision independently
+  random_fraction: 1.0 # Use fully random candidates
+  timeout_ms: 1.0 # Maximum wait in milliseconds to fill an inference batch

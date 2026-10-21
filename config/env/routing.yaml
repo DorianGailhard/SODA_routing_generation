@@ -1,0 +1,5 @@
+name: routing
+
+parameters:
+  switch_budget: 4 # Default switch budget; overridden by a floorplan's specified budget
+  discount: 1.0 # Discount for the reward

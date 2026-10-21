@@ -1,0 +1,10 @@
+# @package _global_
+defaults:
+  - override /dataset: pretrain_24
+  - override /algo: genetic
+  - _self_
+
+name: genetic_search_pretrain_24
+
+dataset:
+  name: pretrain_24

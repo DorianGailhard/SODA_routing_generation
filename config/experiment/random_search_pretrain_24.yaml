@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - override /dataset: pretrain_24
+  - override /algo: random
+  - _self_
+
+name: random_search_pretrain_24
+pretrained: false
+
+dataset:
+  name: pretrain_24
+

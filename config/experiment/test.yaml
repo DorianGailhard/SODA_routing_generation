@@ -1,9 +1,0 @@
-# @package _global_
-defaults:
-  - override /dataset: file
-  - _self_
-
-name: test
-
-dataset:
-  name: complex1

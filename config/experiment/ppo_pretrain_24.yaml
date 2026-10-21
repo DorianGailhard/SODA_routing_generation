@@ -1,0 +1,8 @@
+# @package _global_
+defaults:
+  - override /dataset: pretrain_24
+  - override /algo: PPO
+  - _self_
+
+name: ppo_pretrain_24
+pretrained: false
