@@ -10,14 +10,13 @@ from collections import Counter
 import numpy as np
 import torch as th
 
-from routing_search.core.types import Action
-
 from .shared_memory import (
     SharedPolicySlots,
     SharedRequestSlots,
     SharedResultDispatcher,
     SharedResultSlots,
 )
+from .types import Action
 
 
 # ===========================================================================

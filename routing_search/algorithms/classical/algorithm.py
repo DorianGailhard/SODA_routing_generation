@@ -3,7 +3,7 @@
 import torch as th
 import torch.distributed as dist
 
-from routing_search.core.types import CollectionOutput
+from routing_search.runtime.types import CollectionOutput
 from routing_search.runtime.workers import run_episode_workers
 from routing_search.training.logging import reward_log_stats
 

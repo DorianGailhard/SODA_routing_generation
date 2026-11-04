@@ -11,7 +11,7 @@ from typing import Sequence
 import numpy as np
 import torch as th
 
-from routing_search.core.types import Action
+from .types import Action
 
 
 # ===========================================================================

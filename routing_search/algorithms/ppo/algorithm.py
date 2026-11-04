@@ -4,7 +4,7 @@ import copy
 
 import torch as th
 
-from routing_search.core.types import Batch, CollectionOutput
+from routing_search.runtime.types import Batch, CollectionOutput
 from routing_search.training.logging import reward_log_stats
 
 from .ewma import AdvantageEWMA, advantage_moments

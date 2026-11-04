@@ -4,7 +4,7 @@ import threading
 
 import numpy as np
 
-from routing_search.core.types import StateBuffer
+from .types import StateBuffer
 
 
 # ===========================================================================

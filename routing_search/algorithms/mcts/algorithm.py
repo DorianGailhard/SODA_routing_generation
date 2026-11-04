@@ -11,7 +11,7 @@ os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 import numpy as np
 import torch as th
 
-from routing_search.core.types import Batch, CollectionOutput
+from routing_search.runtime.types import Batch, CollectionOutput
 from routing_search.training.logging import reward_log_stats
 
 from .loss import mcts_loss

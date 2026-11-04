@@ -4,7 +4,7 @@ from collections import deque
 
 import torch as th
 
-from .types import Batch
+from routing_search.runtime.types import Batch
 
 
 # ===========================================================================

@@ -5,7 +5,7 @@ import math
 import numpy as np
 import torch as th
 
-from routing_search.core.types import Action, Policy
+from routing_search.runtime.types import Action, Policy
 
 from . import kernels
 from .buffer import MCTSTreeBuffer

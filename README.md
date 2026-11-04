@@ -31,6 +31,8 @@ where `XXX` follows one of these patterns:
 
 For example, `mcts_finetuning_instance_01_pretrained` loads the MCTS pretrained checkpoint, while the corresponding `scratch` experiment starts from random weights. The heuristic baseline is run separately in `notebooks/heuristic.ipynb`.
 
+Before committing to a full run, try a few short runs with `show_throughput=true` and tune the collection batch size (`training.collection_batch_size_per_gpu`) and the number of workers per rank (`algo.parameters.cpu_workers`) for your hardware.
+
 New experiments can be added by adding a pickle file in `data/` and creating a new config file in `config/experiment/` or passing the parameters directly through the command line. Please refer to the [Hydra documentation](https://hydra.cc/docs/intro/) for more information.
 
 
@@ -50,6 +52,7 @@ Additionally, we provide two Jupyter notebooks: `heuristic.ipynb`, containing ou
 
 
 ## Citation
+
 When using this code, please cite our paper:
 ```
 @article{gailhard2026validity,
@@ -62,4 +65,7 @@ When using this code, please cite our paper:
 
 
 ## Acknowledgments
+
+This codebase was written almost entirely by OpenAI Codex.
+
 We acknowledge the [ANR – FRANCE](https://anr.fr/) (French National Research Agency) for its financial support of the [System On Chip Design leveraging Artificial Intelligence (SODA)](https://anr.fr/Project-ANR-23-IAS3-0004) project under grant ANR-23-IAS3-0004. This project has also been partially funded by the [Hi!PARIS Center on Data Analytics and Artificial Intelligence](https://www.hi-paris.fr/).

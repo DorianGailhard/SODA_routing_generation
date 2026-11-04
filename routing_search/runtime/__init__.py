@@ -1,6 +1,11 @@
 """Inference and multiprocessing runtime infrastructure."""
 
-from .inference_server import InferenceServer
-
-
 __all__ = ["InferenceServer"]
+
+
+def __getattr__(name):
+    if name == "InferenceServer":
+        from .inference_server import InferenceServer
+
+        return InferenceServer
+    raise AttributeError(name)

@@ -6,7 +6,7 @@ import pickle
 import torch as th
 import torch.distributed as dist
 
-from routing_search.core.types import LogImage
+from routing_search.runtime.types import LogImage
 
 
 # ===========================================================================

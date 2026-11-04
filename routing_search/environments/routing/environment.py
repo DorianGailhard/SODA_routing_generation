@@ -5,9 +5,9 @@ from dataclasses import replace
 import torch as th
 from torch.nn import Module
 
-from routing_search.core.types import Action, EvaluationArtifacts, Policy
 from routing_search.environments.routing.state import GraphState
 from routing_search.runtime.state_bank import StateBank
+from routing_search.runtime.types import Action, EvaluationArtifacts, Policy
 
 from .data import state_to_sample
 from .manhattan import routing_costs

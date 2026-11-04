@@ -10,9 +10,8 @@ from concurrent.futures import FIRST_COMPLETED, Future, wait
 import numpy as np
 import torch as th
 
-from routing_search.core.types import Action
-
 from .shared_memory import BatchedInferenceResults
+from .types import Action
 
 
 # ===========================================================================

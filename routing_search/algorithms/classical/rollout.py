@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch as th
 
-from routing_search.core.types import Action
+from routing_search.runtime.types import Action
 
 
 # ===========================================================================

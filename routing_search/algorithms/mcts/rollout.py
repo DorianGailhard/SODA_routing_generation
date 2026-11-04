@@ -5,7 +5,7 @@ import math
 import numpy as np
 import torch as th
 
-from routing_search.core.types import Policy
+from routing_search.runtime.types import Policy
 
 from .targets import MCTSTargets, _damped_return_target
 from .tree import MCTSSearchTree, batch_action_requests

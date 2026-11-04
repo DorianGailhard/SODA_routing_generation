@@ -3,7 +3,7 @@
 import numpy as np
 import torch as th
 
-from routing_search.core.types import Action
+from routing_search.runtime.types import Action
 
 from . import kernels
 from .targets import PPOTargets, trajectory_targets

@@ -11,12 +11,12 @@ import torch.nn as nn
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import OmegaConf
 
-from routing_search.core.replay_buffer import ReplayBuffer
-from routing_search.core.types import Environment, LogImage
 from routing_search.models.popart import value_target_moments
 from routing_search.runtime.inference_server import InferenceServer
+from routing_search.runtime.types import Environment, LogImage
 
 from . import checkpointing, logging
+from .replay_buffer import ReplayBuffer
 
 
 # ===========================================================================
